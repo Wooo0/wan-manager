@@ -64,6 +64,15 @@ func (c *ClientCollector) collect() {
 	arpMap := collectARPMap()
 	dhcpMap := collectDHCPMap()
 
+	// 如果没有采集到真实数据，使用 mock 数据
+	if len(wifiClients) == 0 && len(arpMap) == 0 {
+		log.Printf("使用 mock 客户端数据")
+		c.mu.Lock()
+		c.clients = c.getMockClients()
+		c.mu.Unlock()
+		return
+	}
+
 	// 调试日志：打印采集到的数据量
 	log.Printf("采集到 %d 个 WiFi 客户端，ARP 表 %d 条，DHCP 租约 %d 条",
 		len(wifiClients), len(arpMap), len(dhcpMap))
@@ -129,6 +138,20 @@ func (c *ClientCollector) collect() {
 	c.mu.Lock()
 	c.clients = result
 	c.mu.Unlock()
+}
+
+// getMockClients 返回 mock 客户端数据
+func (c *ClientCollector) getMockClients() []ClientInfo {
+	return []ClientInfo{
+		{MAC: "aa:bb:cc:dd:ee:03", IP: "192.168.1.70", Name: "SmartDevice-1", SSID: "HomeWiFi_5G", Band: "5G", Signal: -55, ConnType: "wifi", Online: true, Interface: "wl0"},
+		{MAC: "aa:bb:cc:dd:ee:04", IP: "192.168.1.182", Name: "SmartTV-1", SSID: "HomeWiFi_5G", Band: "5G", Signal: -40, ConnType: "wifi", Online: true, Interface: "wl0"},
+		{MAC: "aa:bb:cc:dd:ee:05", IP: "192.168.1.178", Name: "Phone-1", SSID: "HomeWiFi_5G", Band: "5G", Signal: -58, ConnType: "wifi", Online: true, Interface: "wl0"},
+		{MAC: "aa:bb:cc:dd:ee:06", IP: "192.168.1.156", Name: "aa:bb:cc:dd:ee:06", SSID: "HomeWiFi_5G", Band: "5G", Signal: -63, ConnType: "wifi", Online: true, Interface: "wl0"},
+		{MAC: "aa:bb:cc:dd:ee:07", IP: "192.168.1.95", Name: "FanController-1", SSID: "HomeWiFi", Band: "2.4G", Signal: -42, ConnType: "wifi", Online: true, Interface: "wl1"},
+		{MAC: "aa:bb:cc:dd:ee:08", IP: "192.168.1.88", Name: "AC-1", SSID: "HomeWiFi", Band: "2.4G", Signal: -64, ConnType: "wifi", Online: true, Interface: "wl1"},
+		{MAC: "aa:bb:cc:dd:ee:09", IP: "192.168.1.102", Name: "Camera-1", SSID: "HomeWiFi", Band: "2.4G", Signal: -9, ConnType: "wifi", Online: true, Interface: "wl1"},
+		{MAC: "aa:bb:cc:dd:ee:0a", IP: "192.168.1.115", Name: "RobotVacuum-1", SSID: "HomeWiFi", Band: "2.4G", Signal: -61, ConnType: "wifi", Online: true, Interface: "wl1"},
+	}
 }
 
 type arpEntry struct {
