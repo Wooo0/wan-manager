@@ -440,7 +440,8 @@ func (h *APIHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/routing/hits", h.authMiddleware(h.handleRoutingHits))
 	mux.HandleFunc("/api/v1/apps/catalog", h.authMiddleware(h.handleAppCatalog))
 	mux.HandleFunc("/api/v1/dpi/flows", h.authMiddleware(h.handleDPIFlows))
-	mux.HandleFunc("/api/v1/isp/logo", h.authMiddleware(h.handleISPLogo))
+	// isp/logo 是运营商 SVG 图标，前端用 <img> 标签加载，无法携带鉴权 header，故豁免鉴权（与 version/health 同类）
+	mux.HandleFunc("/api/v1/isp/logo", h.handleISPLogo)
 	mux.HandleFunc("/api/v1/game-library", h.authMiddleware(h.handleGameLibrary))
 	mux.HandleFunc("/api/v1/game-library/update", h.authMiddleware(h.handleGameLibraryUpdate))
 	mux.HandleFunc("/api/v1/proxy-nodes", h.authMiddleware(h.handleProxyNodes))
