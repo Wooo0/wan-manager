@@ -92,9 +92,13 @@ func (m *Manager) setupIPTablesV6() error {
 	// 代理节点 v6（链首，第一优先级）
 	if m.config.Proxy.Enabled {
 		if tableNum := m.wanTable[m.config.Proxy.WAN]; tableNum != 0 {
-			cmd := fmt.Sprintf("ip6tables -t mangle -I WAN_MANAGER6 -m set --match-set %s dst -j MARK --set-mark %d", v6set(proxySetName), tableNum)
-			if err := m.runCmd("sh", "-c", cmd); err != nil {
-				log.Printf("添加 v6 代理节点选路规则失败: %v", err)
+			if m.wanHasV6(m.config.Proxy.WAN) {
+				cmd := fmt.Sprintf("ip6tables -t mangle -I WAN_MANAGER6 -m set --match-set %s dst -j MARK --set-mark %d", v6set(proxySetName), tableNum)
+				if err := m.runCmd("sh", "-c", cmd); err != nil {
+					log.Printf("添加 v6 代理节点选路规则失败: %v", err)
+				}
+			} else {
+				log.Printf("IPv6 双栈: 代理节点目标 WAN %s 无 v6 出口，v6 代理流量落回默认出口", m.config.Proxy.WAN)
 			}
 		}
 	}
@@ -110,6 +114,11 @@ func (m *Manager) setupIPTablesV6() error {
 		}
 		tableNum := m.wanTable[rule.WAN]
 		if tableNum == 0 {
+			continue
+		}
+		// 防护：目标 WAN 无 v6 出口则跳过该规则的 v6 mark，v6 流量落回 main 表
+		if !m.wanHasV6(rule.WAN) {
+			log.Printf("IPv6 双栈: 规则 %q 目标 WAN %s 无 v6 出口，该规则的 v6 流量走默认出口", rule.Name, rule.WAN)
 			continue
 		}
 		cmd := fmt.Sprintf("ip6tables -t mangle -A WAN_MANAGER6 -m set --match-set %s dst -j MARK --set-mark %d", v6set(setName), tableNum)
@@ -134,6 +143,11 @@ func (m *Manager) setupIPTablesV6() error {
 			if tableNum == 0 {
 				continue
 			}
+			// 防护：运营商映射到的 WAN 无 v6 出口则跳过，v6 流量落回 main 表
+			if !m.wanHasV6(wan) {
+				log.Printf("IPv6 双栈: 运营商 %s 映射 WAN %s 无 v6 出口，v6 运营商分流跳过", op, wan)
+				continue
+			}
 			cmd := fmt.Sprintf("ip6tables -t mangle -A WAN_MANAGER6 -m set --match-set %s dst -j MARK --set-mark %d", v6set(setName), tableNum)
 			if err := m.runCmd("sh", "-c", cmd); err != nil {
 				log.Printf("添加 v6 运营商分流规则失败: %v", err)
@@ -143,9 +157,49 @@ func (m *Manager) setupIPTablesV6() error {
 	return nil
 }
 
+// detectV6CapableWANs 探测各 WAN 是否有 IPv6 默认路由（即该 WAN 能承载公网 IPv6 流量）。
+// 只有具备 v6 出口的 WAN 才参与 v6 分流：无 v6 的 WAN 若被 v6 规则 mark 到对应空路由表，
+// 流量会直接丢包——防护逻辑是跳过这些 WAN 的 v6 mark，让流量落回 main 表走有 v6 的出口。
+// 返回是否有至少一个 WAN 支持 v6（全不支持时 v6 分流整体应视为无意义）。
+func (m *Manager) detectV6CapableWANs() bool {
+	any := false
+	m.healthMu.Lock()
+	defer m.healthMu.Unlock()
+	for wan := range m.wanTable {
+		// Mock/开发环境（无系统工具）模拟全部具备 v6，保持测试与开发行为一致；
+		// 真实路由器上才按实际 v6 网关检测。
+		var ok bool
+		if m.noSysTools {
+			ok = true
+		} else {
+			ok = m.getWANGateway6(wan) != ""
+		}
+		m.v6WANs[wan] = ok
+		if ok {
+			any = true
+			log.Printf("IPv6 双栈: WAN %s 具备 v6 出口（参与 v6 分流）", wan)
+		} else {
+			log.Printf("IPv6 双栈: WAN %s 无 v6 默认路由，v6 流量将自动落回有 v6 的出口（不参与 v6 分流）", wan)
+		}
+	}
+	return any
+}
+
+// wanHasV6 该 WAN 是否具备 IPv6 出口（detectV6CapableWANs 之后有效）。
+func (m *Manager) wanHasV6(wan string) bool {
+	m.healthMu.Lock()
+	defer m.healthMu.Unlock()
+	return m.v6WANs[wan]
+}
+
 // setupIPRulesV6 配置 IPv6 的 fwmark 路由规则与默认路由。
 func (m *Manager) setupIPRulesV6() error {
 	for wan, tableNum := range m.wanTable {
+		// 防护：无 v6 出口的 WAN 不建 ip -6 rule、不填路由表，
+		// 否则 fwmark 会把 v6 流量引到空表直接丢包。
+		if !m.wanHasV6(wan) {
+			continue
+		}
 		cmd := fmt.Sprintf("ip -6 rule add fwmark %d table %d", tableNum, tableNum)
 		if err := m.runCmd("sh", "-c", cmd); err != nil {
 			log.Printf("添加 v6 ip rule 失败: %v", err)

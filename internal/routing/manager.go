@@ -76,6 +76,8 @@ type Manager struct {
 	healthMu     sync.Mutex      // 保护 wanHealth
 	healthStop   chan struct{}   // 停止健康探测的信号
 	healthStopMu sync.Mutex      // 保护 healthStop 启停
+
+	v6WANs map[string]bool // WAN 名 -> 是否有 IPv6 默认路由（双栈分流防护：无 v6 的 WAN 不参与 v6 分流）
 }
 
 // SetISPData 注入启动时加载的运营商 IP 段（远程优先、本地快照回退的结果）。
@@ -137,6 +139,7 @@ func NewManager(config *RoutingConfig, wanInterfaces []string) *Manager {
 		appSets:      make(map[string]string),
 		ispWAN:       make(map[string]string),
 		wanHealth:    make(map[string]bool),
+		v6WANs:       make(map[string]bool),
 	}
 
 	// 检查 ipset 是否可用（Windows/开发环境跳过系统操作）
@@ -270,6 +273,9 @@ func (m *Manager) Start() error {
 
 	// 3.5 IPv6 双栈通道（镜像 ip6tables + ip -6 rule）
 	if m.config.EnableV6 {
+		// 先探测哪些 WAN 具备 v6 出口：无 v6 的 WAN 不参与 v6 分流，
+		// 避免 fwmark 把 v6 流量引到空路由表丢包（防护）。
+		m.detectV6CapableWANs()
 		if err := m.createIPSetsV6(); err != nil {
 			return fmt.Errorf("创建 v6 ipset 失败: %w", err)
 		}
@@ -279,7 +285,7 @@ func (m *Manager) Start() error {
 		if err := m.setupIPRulesV6(); err != nil {
 			return fmt.Errorf("配置 ip -6 rule 失败: %w", err)
 		}
-		log.Println("IPv6 双栈分流已启用")
+		log.Println("IPv6 双栈分流已启用（仅 v6 出口 WAN 参与）")
 	}
 
 	// 4. 注册 DPI 回调（检测器自身生命周期由 main 管理，
@@ -376,6 +382,7 @@ func (m *Manager) Reload(config *RoutingConfig) error {
 			return err
 		}
 		if config.EnableV6 {
+			m.detectV6CapableWANs()
 			if err := m.createIPSetsV6(); err != nil {
 				return err
 			}
