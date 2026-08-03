@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -110,6 +111,20 @@ func mergeIPSSegments(dst *[]string, src []string) {
 			seen[s] = struct{}{}
 		}
 	}
+}
+
+// WANList 返回真正参与策略路由分流的 WAN 名列表（wanTable 的键，
+// 即 config.toml 中 [[wan]] 定义的接口；不含 wan6/wan6_2 等 IPv6 逻辑接口）。
+// 供前端「运营商未匹配出口 / 代理节点选路」下拉使用。
+func (m *Manager) WANList() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	wans := make([]string, 0, len(m.wanTable))
+	for wan := range m.wanTable {
+		wans = append(wans, wan)
+	}
+	sort.Strings(wans)
+	return wans
 }
 
 // NewManager 创建策略路由管理器

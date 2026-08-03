@@ -635,9 +635,14 @@ func (h *APIHandler) handleGetRouting(w http.ResponseWriter, r *http.Request) {
 	result["device_rules"] = deviceRules
 	result["device_policy_options"] = routing.DeviceRulePolicyOptions()
 
-	// WAN 口列表（供前端运营商未匹配出口下拉使用）
+	// WAN 口列表（供前端运营商未匹配出口下拉使用）：
+	// 只列真正参与策略路由分流的 WAN（config.toml 的 [[wan]] 定义），
+	// 避免把 wan6/wan6_2 等 IPv6 逻辑接口也列进来（它们不参与 IPv4 分流）。
 	wans := []string{}
-	if mwan3Config != nil {
+	if h.routingManager != nil {
+		wans = h.routingManager.WANList()
+	}
+	if len(wans) == 0 && mwan3Config != nil {
 		for _, iface := range mwan3Config.Interfaces {
 			wans = append(wans, iface.Name)
 		}
