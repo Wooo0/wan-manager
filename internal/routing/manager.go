@@ -875,11 +875,13 @@ func (m *Manager) setupIPRules() error {
 		// 获取 WAN 口的网关
 		gateway := m.getWANGateway(wan)
 		if gateway != "" {
-			cmd = fmt.Sprintf("ip route add default via %s table %d", gateway, tableNum)
+			// 明确绑定真实设备（pppoe-wan/pppoe-wan_2），避免多默认路由时 via 走错设备
+			iface := m.wanInterface[wan]
+			cmd := fmt.Sprintf("ip route add default via %s dev %s table %d", gateway, iface, tableNum)
 			if err := m.runCmd("sh", "-c", cmd); err != nil {
 				log.Printf("配置路由表失败: %v", err)
 			}
-			log.Printf("配置路由表 %d: 默认网关 %s", tableNum, gateway)
+			log.Printf("配置路由表 %d: 默认网关 %s dev %s", tableNum, gateway, iface)
 		}
 	}
 	return nil

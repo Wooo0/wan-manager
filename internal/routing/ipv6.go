@@ -151,7 +151,8 @@ func (m *Manager) setupIPRulesV6() error {
 			log.Printf("添加 v6 ip rule 失败: %v", err)
 		}
 		if gateway := m.getWANGateway6(wan); gateway != "" {
-			cmd = fmt.Sprintf("ip -6 route add default via %s table %d", gateway, tableNum)
+			iface := m.wanInterface[wan]
+			cmd = fmt.Sprintf("ip -6 route add default via %s dev %s table %d", gateway, iface, tableNum)
 			if err := m.runCmd("sh", "-c", cmd); err != nil {
 				log.Printf("配置 v6 路由表失败: %v", err)
 			}
