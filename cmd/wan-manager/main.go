@@ -5,10 +5,12 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -19,6 +21,7 @@ import (
 	"github.com/Wooo0/wan-manager/internal/isp"
 	ispdata "github.com/Wooo0/wan-manager/internal/rules/ispdata"
 	"github.com/Wooo0/wan-manager/internal/routing"
+	"github.com/Wooo0/wan-manager/internal/rules"
 )
 
 var version = "dev"
@@ -27,8 +30,14 @@ func main() {
 	configPath := flag.String("config", "/etc/wan-manager/config.toml", "配置文件路径")
 	routingConfigPath := flag.String("routing-config", "", "策略路由配置文件路径（默认与主配置同目录的 routing.toml）")
 	showVersion := flag.Bool("version", false, "显示版本")
+	logFile := flag.String("log-file", "", "日志文件路径（为空则输出到 stderr；超过 1MB 自动轮转保留 1 份备份）")
 	forceDefaults := flag.Bool("force-defaults", false, "配置加载失败或关键字段（WAN 接口）缺失时强制使用默认配置")
 	flag.Parse()
+
+	// 日志文件轮转输出
+	if *logFile != "" {
+		log.SetOutput(newRotatingWriter(*logFile))
+	}
 
 	// 兼容 --version（Go flag 包默认只识别 -version，这里手动转换）
 	for _, arg := range os.Args[1:] {
@@ -63,8 +72,15 @@ func main() {
 		}
 	}
 
+	// 解析监听地址：listen_addr 支持 "auto"（自动检测 LAN IP 绑定，失败回退全接口）
+	listenAddr := cfg.Server.ListenAddr
+	if strings.EqualFold(listenAddr, "auto") || strings.HasPrefix(strings.ToLower(listenAddr), "auto:") {
+		listenAddr = resolveListenAddrAuto(listenAddr)
+		log.Printf("listen_addr=auto -> 自动绑定 %s", listenAddr)
+	}
+
 	log.Printf("wan-manager %s 启动", version)
-	log.Printf("监听地址: %s", cfg.Server.ListenAddr)
+	log.Printf("监听地址: %s", listenAddr)
 	log.Printf("采集间隔: %d 秒", cfg.Collector.Interval)
 	log.Printf("WAN 接口数量: %d", len(cfg.WAN))
 	for _, w := range cfg.WAN {
@@ -155,11 +171,12 @@ func main() {
 	}
 
 	mux := http.NewServeMux()
-	apiHandler := api.NewAPIHandler(wanCollector, clientCollector, routingManager, version, *routingConfigPath)
+	apiHandler := api.NewAPIHandler(wanCollector, clientCollector, routingManager, version, *routingConfigPath, *configPath,
+		cfg.Server.EnableLogin, cfg.Server.Token, cfg.Server.Username, cfg.Server.Password, cfg.Server.SessionTTL)
 	apiHandler.RegisterRoutes(mux)
 
 	server := &http.Server{
-		Addr:    cfg.Server.ListenAddr,
+		Addr:    listenAddr,
 		Handler: mux,
 	}
 
@@ -167,6 +184,63 @@ func main() {
 		log.Printf("HTTP 服务启动: %s", cfg.Server.ListenAddr)
 		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("HTTP 服务错误: %v", err)
+		}
+	}()
+
+	// 游戏规则库每周自动更新（SSTap-Rule 上游仓库）。
+	// 更新成功后若策略路由已启用，自动重载让游戏 ipset 重新灌入最新 CIDR。
+	if gameDir != "" {
+		go func() {
+			ticker := time.NewTicker(7 * 24 * time.Hour)
+			defer ticker.Stop()
+			for range ticker.C {
+				log.Println("定时更新游戏规则库（每周）...")
+				if _, err := rules.UpdateFromGit(gameDir); err != nil {
+					log.Printf("定时更新游戏规则库失败: %v", err)
+					continue
+				}
+				if routingCfg.Enabled {
+					if err := routingManager.Reload(routingManager.GetConfigCopy()); err != nil {
+						log.Printf("游戏规则库更新后重载路由失败: %v", err)
+					} else {
+						log.Println("游戏规则库更新后已重载路由")
+					}
+				}
+			}
+		}()
+	}
+
+	// routing.toml 热重载：定期检查文件 mtime/size，变化则自动重新加载并 Reload。
+	// 这样直接编辑配置文件（如 scp/sed）也能即时生效，无需重启或点按钮。
+	go func() {
+		var lastMod time.Time
+		var lastSize int64
+		if fi, err := os.Stat(*routingConfigPath); err == nil {
+			lastMod = fi.ModTime()
+			lastSize = fi.Size()
+		}
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			fi, err := os.Stat(*routingConfigPath)
+			if err != nil {
+				continue // 文件不存在（如被临时移动），跳过
+			}
+			if fi.ModTime().Equal(lastMod) && fi.Size() == lastSize {
+				continue
+			}
+			lastMod = fi.ModTime()
+			lastSize = fi.Size()
+			newCfg, err := routing.LoadRoutingConfig(*routingConfigPath)
+			if err != nil {
+				log.Printf("热重载: 配置解析失败，保留当前配置: %v", err)
+				continue
+			}
+			if err := routingManager.Reload(newCfg); err != nil {
+				log.Printf("热重载: Reload 失败: %v", err)
+				continue
+			}
+			log.Printf("热重载: 检测到 routing.toml 变化，已自动重载（rules=%d, proxy=%v）", len(newCfg.Rules), newCfg.Proxy.Enabled)
 		}
 	}()
 
@@ -272,4 +346,107 @@ func resolveDir(p string) string {
 		return p
 	}
 	return filepath.Join(filepath.Dir(exe), p)
+}
+
+// maxLogSize 单个日志文件上限（1MB），超过后重命名为 .1 并新建。
+const maxLogSize = 1 << 20
+
+// lanIfaceHints 常见 LAN 接口名（按优先级匹配）。
+var lanIfaceHints = []string{"br-lan", "br0", "lan", "eth0.1", "eth1", "eth0", "ra0", "rai0"}
+
+// resolveListenAddrAuto 处理 listen_addr 为 "auto[:port]" 的情况：
+// 自动扫描本机 up 的非回环接口，优先匹配常见 LAN 接口名，取其私网 IPv4 绑定；
+// 全部失败则回退 ":8899"（全接口，与旧行为一致，保证服务一定能起来）。
+// 端口默认 8899，也可写 "auto:9000" 指定。
+func resolveListenAddrAuto(addr string) string {
+	port := ":8899"
+	if rest, after, found := strings.Cut(strings.ToLower(addr), ":"); found && rest == "auto" && after != "" {
+		// "auto:xxx" 形式，保留用户指定端口
+		port = ":" + after
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ":8899"
+	}
+	// 第一遍：优先匹配常见 LAN 接口名
+	for _, hint := range lanIfaceHints {
+		for _, iface := range ifaces {
+			if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+				continue
+			}
+			if iface.Name != hint {
+				continue
+			}
+			if ip := firstPrivateIPv4(iface); ip != "" {
+				return ip + port
+			}
+		}
+	}
+	// 第二遍：任意 up 的非回环接口取私网 IPv4（OpenWrt 上 WAN 也是私网口，但优先 LAN 名已过滤）
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		if ip := firstPrivateIPv4(iface); ip != "" {
+			return ip + port
+		}
+	}
+	return ":8899"
+}
+
+// firstPrivateIPv4 返回接口上第一个私网 IPv4（10/8、172.16/12、192.168/16）。
+func firstPrivateIPv4(iface net.Interface) string {
+	addrs, err := iface.Addrs()
+	if err != nil {
+		return ""
+	}
+	for _, a := range addrs {
+		var ip net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if ip == nil || ip.To4() == nil {
+			continue
+		}
+		if ip.IsPrivate() {
+			return ip.String()
+		}
+	}
+	return ""
+}
+
+// rotatingWriter 按大小轮转的日志 writer：写满后把当前文件改名为 path.1（覆盖旧的备份）。
+type rotatingWriter struct {
+	path string
+	size int64
+}
+
+func (w *rotatingWriter) Write(p []byte) (int, error) {
+	if w.size+int64(len(p)) > maxLogSize {
+		// 轮转：旧文件归档为 .1，重来
+		_ = os.Rename(w.path, w.path+".1")
+		w.size = 0
+	}
+	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return 0, err
+	}
+	n, err := f.Write(p)
+	closeErr := f.Close()
+	if err != nil {
+		return n, err
+	}
+	if closeErr != nil {
+		return n, closeErr
+	}
+	w.size += int64(n)
+	return n, nil
+}
+
+// newRotatingWriter 创建日志轮转 writer。
+func newRotatingWriter(path string) *rotatingWriter {
+	return &rotatingWriter{path: path}
 }

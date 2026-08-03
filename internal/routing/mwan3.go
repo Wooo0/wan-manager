@@ -57,29 +57,28 @@ type MWAN3Rule struct {
 	Src       string `json:"src"`
 	Dst       string `json:"dst"`
 	Proto     string `json:"proto"`
+	SrcPort   string `json:"src_port,omitempty"` // 源端口（mwan3 uci: src_port）
+	DstPort   string `json:"dst_port,omitempty"` // 目的端口（mwan3 uci: dest_port）
 	UsePolicy string `json:"use_policy"`
 }
 
 func LoadMWAN3Config(path string) (*MWAN3Config, error) {
-	config := &MWAN3Config{
-		Interfaces: []MWAN3Interface{},
-		Members:    []MWAN3Member{},
-		Policies:   []MWAN3Policy{},
-		Rules:      []MWAN3Rule{},
-		Devices:    []MWAN3Device{},
-	}
-
 	if path == "" {
 		path = "/etc/config/mwan3"
 	}
-
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return config, nil
+			return emptyMWAN3Config(), nil
 		}
 		return nil, fmt.Errorf("读取mwan3配置失败: %w", err)
 	}
+	return LoadMWAN3ConfigFromData(data)
+}
+
+// LoadMWAN3ConfigFromData 从字节解析 mwan3 UCI 配置（供测试 / 内存配置使用）。
+func LoadMWAN3ConfigFromData(data []byte) (*MWAN3Config, error) {
+	config := emptyMWAN3Config()
 
 	scanner := bufio.NewScanner(strings.NewReader(string(data)))
 	var currentSection string
@@ -124,6 +123,17 @@ func LoadMWAN3Config(path string) (*MWAN3Config, error) {
 	}
 
 	return config, nil
+}
+
+// emptyMWAN3Config 返回空配置骨架。
+func emptyMWAN3Config() *MWAN3Config {
+	return &MWAN3Config{
+		Interfaces: []MWAN3Interface{},
+		Members:    []MWAN3Member{},
+		Policies:   []MWAN3Policy{},
+		Rules:      []MWAN3Rule{},
+		Devices:    []MWAN3Device{},
+	}
 }
 
 func (c *MWAN3Config) addOption(section, name, option, value string) {
@@ -264,12 +274,16 @@ func (r *MWAN3Rule) setOption(option, value string) {
 	switch option {
 	case "enabled":
 		r.Enabled = value == "1"
-	case "src":
+	case "src", "src_ip":
 		r.Src = value
-	case "dst":
+	case "dst", "dest_ip":
 		r.Dst = value
 	case "proto":
 		r.Proto = value
+	case "src_port":
+		r.SrcPort = value
+	case "dst_port", "dest_port":
+		r.DstPort = value
 	case "use_policy":
 		r.UsePolicy = value
 	}
@@ -277,17 +291,29 @@ func (r *MWAN3Rule) setOption(option, value string) {
 
 func (r *MWAN3Rule) addList(listName, value string) {
 	switch listName {
-	case "src":
+	case "src", "src_ip":
 		if r.Src == "" {
 			r.Src = value
 		} else {
 			r.Src += ", " + value
 		}
-	case "dst":
+	case "dst", "dest_ip":
 		if r.Dst == "" {
 			r.Dst = value
 		} else {
 			r.Dst += ", " + value
+		}
+	case "src_port":
+		if r.SrcPort == "" {
+			r.SrcPort = value
+		} else {
+			r.SrcPort += ", " + value
+		}
+	case "dst_port", "dest_port":
+		if r.DstPort == "" {
+			r.DstPort = value
+		} else {
+			r.DstPort += ", " + value
 		}
 	}
 }

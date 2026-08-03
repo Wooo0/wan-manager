@@ -471,6 +471,226 @@ show_logs() {
 #  配置管理
 #============================================================
 
+# 设置 config.toml [server] 段的键值。
+# $1=key  $2=value  $3=quoted（yes=字符串加引号，默认；no=原样输出，如布尔值）
+set_toml_server_value() {
+    key="$1"
+    value="$2"
+    quoted="${3:-yes}"
+    if [ ! -f "$CONFIG_FILE" ]; then
+        mkdir -p "$CONFIG_DIR"
+        download_file "${GITHUB_RAW}/deploy/config.toml.example" "$CONFIG_FILE" 2>/dev/null
+        if [ ! -f "$CONFIG_FILE" ]; then
+            echo "[server]" > "$CONFIG_FILE"
+        fi
+    fi
+    if [ "$quoted" = "yes" ]; then
+        entry="${key} = \"${value}\""
+        # sed 替换串需转义 & \ 与分隔符 |
+        esc=$(printf '%s' "$value" | sed 's/[\\&|]/\\&/g')
+        rep="${key} = \"${esc}\""
+    else
+        entry="${key} = ${value}"
+        rep="${entry}"
+    fi
+    if grep -qE '^\s*\[server\]' "$CONFIG_FILE"; then
+        # key 已存在于 [server] 段 → 替换；否则插入到 [server] 行后
+        if awk "/^\\[server\\]/{f=1;next} /^\\[/{f=0} f && /^[[:space:]]*${key}[[:space:]]*=/{print \"YES\"; exit}" "$CONFIG_FILE" | grep -q YES; then
+            sed -i "/^\[server\]/,/^\[/ s|^[[:space:]]*${key}[[:space:]]*=.*|${rep}|" "$CONFIG_FILE"
+        else
+            sed -i "/^\[server\]/a ${entry}" "$CONFIG_FILE"
+        fi
+    else
+        echo "" >> "$CONFIG_FILE"
+        echo "[server]" >> "$CONFIG_FILE"
+        echo "${entry}" >> "$CONFIG_FILE"
+    fi
+}
+
+get_toml_server_value() {
+    key="$1"
+    if [ -f "$CONFIG_FILE" ]; then
+        awk "/^\\[server\\]/{f=1;next} /^\\[/{f=0} f && /^[[:space:]]*${key}[[:space:]]*=/{gsub(/^[[:space:]]*[^=]*=[[:space:]]*\"?/, \"\"); gsub(/\"?[[:space:]]*$/, \"\"); print; exit}" "$CONFIG_FILE"
+    fi
+}
+
+get_enable_login() {
+    v=$(get_toml_server_value "enable_login")
+    [ -n "$v" ] && echo "$v" || echo "true"   # 默认 true
+}
+
+setup_account() {
+    print_banner
+    echo ""
+    echo -e "  ${WHITE}${BOLD}◆ 设置 / 修改账号密码${NC}"
+    print_separator
+    echo ""
+    echo -e "  ${GRAY}设置后访问 Web 面板需用此账号登录（会话默认 24 小时）。${NC}"
+    echo ""
+    printf "  请输入用户名 (当前: %s): " "$(get_toml_server_value username)"
+    read -r username
+    if [ -z "$username" ]; then
+        echo -e "  ${RED}✗ 用户名不能为空${NC}"
+        pause
+        return
+    fi
+    printf "  请输入密码: "
+    read -r password
+    if [ -z "$password" ]; then
+        echo -e "  ${RED}✗ 密码不能为空${NC}"
+        pause
+        return
+    fi
+    printf "  请再次输入密码: "
+    read -r password2
+    if [ "$password" != "$password2" ]; then
+        echo -e "  ${RED}✗ 两次输入的密码不一致${NC}"
+        pause
+        return
+    fi
+    set_toml_server_value "username" "$username"
+    set_toml_server_value "password" "$password"
+    echo ""
+    echo -e "  ${GREEN}✓ 账号密码已保存${NC}"
+    printf "  是否立即重启服务使配置生效? [Y/n]: "
+    read -r confirm
+    case "$confirm" in
+        n|N|no) echo -e "  ${YELLOW}配置已保存，稍后重启服务生效（主菜单 3. 重启服务）${NC}" ;;
+        *) restart_service ;;
+    esac
+}
+
+toggle_login() {
+    print_banner
+    echo ""
+    echo -e "  ${WHITE}${BOLD}◆ 账号密码登录开关${NC}"
+    print_separator
+    echo ""
+    current=$(get_enable_login)
+    if [ "$current" = "true" ]; then
+        echo -e "  当前状态: ${GREEN}已启用${NC}"
+        printf "  是否关闭账号密码登录? [y/N]: "
+        read -r confirm
+        case "$confirm" in
+            y|Y|yes) set_toml_server_value "enable_login" "false" no
+                echo -e "  ${GREEN}✓ 已关闭账号密码登录${NC}"
+                echo -e "  ${YELLOW}注意：关闭后需使用静态 token 或保持完全开放${NC}" ;;
+            *) echo -e "  ${YELLOW}未修改${NC}" ;;
+        esac
+    else
+        echo -e "  当前状态: ${RED}已关闭${NC}"
+        printf "  是否启用账号密码登录? [y/N]: "
+        read -r confirm
+        case "$confirm" in
+            y|Y|yes) set_toml_server_value "enable_login" "true" no
+                echo -e "  ${GREEN}✓ 已启用账号密码登录${NC}" ;;
+            *) echo -e "  ${YELLOW}未修改${NC}" ;;
+        esac
+    fi
+    printf "  是否立即重启服务使配置生效? [Y/n]: "
+    read -r confirm
+    case "$confirm" in
+        n|N|no) echo -e "  ${YELLOW}配置已保存，稍后重启服务生效${NC}" ;;
+        *) restart_service ;;
+    esac
+}
+
+setup_token() {
+    print_banner
+    echo ""
+    echo -e "  ${WHITE}${BOLD}◆ 静态 token 管理${NC}"
+    print_separator
+    echo ""
+    current=$(get_toml_server_value "token")
+    if [ -n "$current" ]; then
+        echo -e "  当前 token: ${CYAN}${current}${NC}"
+    else
+        echo -e "  当前 token: ${GRAY}（未设置）${NC}"
+    fi
+    echo ""
+    echo -e "  静态 token 作为账号密码之外的管理员/脚本备用通道。"
+    echo -e "  输入新 token 覆盖，或留空后选择清除。"
+    printf "  请输入新 token（直接回车跳过）: "
+    read -r token
+    if [ -n "$token" ]; then
+        set_toml_server_value "token" "$token"
+        echo -e "  ${GREEN}✓ token 已更新${NC}"
+    else
+        printf "  是否清除当前 token? [y/N]: "
+        read -r confirm
+        case "$confirm" in
+            y|Y|yes) set_toml_server_value "token" ""; echo -e "  ${GREEN}✓ token 已清除${NC}" ;;
+            *) echo -e "  ${YELLOW}未修改${NC}" ;;
+        esac
+    fi
+    printf "  是否立即重启服务使配置生效? [Y/n]: "
+    read -r confirm
+    case "$confirm" in
+        n|N|no) echo -e "  ${YELLOW}配置已保存，稍后重启服务生效${NC}" ;;
+        *) restart_service ;;
+    esac
+}
+
+show_security() {
+    print_banner
+    echo ""
+    echo -e "  ${WHITE}${BOLD}◆ 当前安全配置${NC}"
+    print_separator
+    echo ""
+    username=$(get_toml_server_value "username")
+    password=$(get_toml_server_value "password")
+    token=$(get_toml_server_value "token")
+    echo -e "  账号密码登录: $(get_enable_login)"
+    echo -e "  用户名:       ${WHITE}${username:-（未设置）}${NC}"
+    if [ -n "$password" ]; then
+        echo -e "  密码:         ${GRAY}（已设置）${NC}"
+    else
+        echo -e "  密码:         ${GRAY}（未设置）${NC}"
+    fi
+    if [ -n "$token" ]; then
+        echo -e "  静态 token:   ${CYAN}${token}${NC}"
+    else
+        echo -e "  静态 token:   ${GRAY}（未设置）${NC}"
+    fi
+    echo ""
+    echo -e "  配置路径: ${CYAN}$CONFIG_FILE${NC}"
+    echo ""
+    print_separator
+    pause
+}
+
+security_menu() {
+    while true; do
+        print_banner
+        echo ""
+        echo -e "  ${WHITE}${BOLD}◆ 账号与安全${NC}"
+        print_separator
+        echo ""
+        echo -e "    ${WHITE}1.${NC} 设置 / 修改账号密码"
+        echo -e "    ${WHITE}2.${NC} 启用 / 关闭账号密码登录"
+        echo -e "    ${WHITE}3.${NC} 设置 / 清除静态 token"
+        echo -e "    ${WHITE}4.${NC} 查看当前安全配置"
+        echo ""
+        echo -e "    ${WHITE}0.${NC} 返回主菜单"
+        echo ""
+        show_status_bar
+        printf "  请选择: "
+        read -r choice
+        case "$choice" in
+            1) setup_account ;;
+            2) toggle_login ;;
+            3) setup_token ;;
+            4) show_security ;;
+            0) return ;;
+            *)
+                echo ""
+                echo -e "  ${RED}无效选项: $choice${NC}"
+                sleep 1
+                ;;
+        esac
+    done
+}
+
 edit_config() {
     print_banner
     echo ""
@@ -494,6 +714,7 @@ edit_config() {
     echo -e "    ${WHITE}2.${NC} 使用 vim 编辑"
     echo -e "    ${WHITE}3.${NC} 查看配置内容"
     echo -e "    ${WHITE}4.${NC} 恢复默认配置"
+    echo -e "    ${WHITE}5.${NC} 账号与安全设置"
     echo -e "    ${WHITE}0.${NC} 返回主菜单"
     echo ""
     printf "  请选择: "
@@ -543,6 +764,7 @@ edit_config() {
             esac
             edit_config
             ;;
+        5) security_menu ;;
         0) return ;;
         *) edit_config ;;
     esac
@@ -1051,10 +1273,11 @@ main_menu() {
         echo -e "    ${WHITE}4.${NC} 查看状态"
         echo -e "    ${WHITE}5.${NC} 查看日志"
         echo -e "    ${WHITE}6.${NC} 配置管理"
+        echo -e "    ${WHITE}7.${NC} 账号与安全"
         echo ""
-        echo -e "    ${WHITE}7.${NC} 高级功能"
-        echo -e "    ${WHITE}8.${NC} 升级版本"
-        echo -e "    ${WHITE}9.${NC} 卸载程序"
+        echo -e "    ${WHITE}8.${NC} 高级功能"
+        echo -e "    ${WHITE}9.${NC} 升级版本"
+        echo -e "    ${WHITE}10.${NC} 卸载程序"
         echo ""
         echo -e "    ${WHITE}0.${NC} 退出"
         echo ""
@@ -1069,9 +1292,10 @@ main_menu() {
             4) show_status_detail ;;
             5) show_logs 50 ;;
             6) edit_config ;;
-            7) advanced_menu ;;
-            8) update_service ;;
-            9) uninstall_service ;;
+            7) security_menu ;;
+            8) advanced_menu ;;
+            9) update_service ;;
+            10) uninstall_service ;;
             0|q|Q|quit|exit)
                 clear_screen
                 exit 0
@@ -1098,6 +1322,7 @@ if [ $# -gt 0 ]; then
         update|upgrade) update_service ;;
         log|logs) show_logs "${2:-50}" ;;
         config) edit_config ;;
+        security) security_menu ;;
         uninstall) uninstall_service ;;
         version) get_current_version; echo ;;
         advanced) advanced_menu ;;
@@ -1114,6 +1339,7 @@ if [ $# -gt 0 ]; then
             echo "  update      升级版本"
             echo "  log [行数]  查看日志（默认50行）"
             echo "  config      配置管理"
+            echo "  security    账号与安全设置"
             echo "  advanced    高级功能"
             echo "  uninstall   卸载程序"
             echo "  version     查看版本"

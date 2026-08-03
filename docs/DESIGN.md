@@ -132,6 +132,38 @@
 ### 3.1.4 执行（`manager.go`）
 `createIPSets` 建 `isp_telecom/isp_unicom/isp_mobile`（hash:net）并灌入 IP 段；`setupIPTables` 仅在 `enabled=true` 时，按 `运营商→WAN` 映射为 `isp_*` 集合添加 `dst` 匹配 + MARK。
 
+### 3.2 代理节点固定选路（ShellClash，已实现 2026-08-03）
+
+背景：代理节点的连接最终也要走出口选路（见对话结论），若节点 IP 未被规则命中会被 mwan3 balanced 随机分配，或被子网/运营商分流带错口。正解是给节点 IP 固定一条质量最好的 WAN。
+
+数据来源：ShellClash 的 `/etc/ShellClash/config.yaml`（明文 YAML，`proxies[].server` 为 IP 或域名）。**Clash RESTful API（external-controller）拿不到节点 IP**（`/proxies` 只返回节点名/类型/延迟），故采用读文件方案。
+
+- 配置：`routing.toml` 的 `[proxy]` 段（`enabled` / `config_path` / `wan` / `sync_interval`）。
+- 解析：`internal/routing/proxy_nodes.go` —— `ParseShellClashConfig`（yaml.v3）→ `resolveNodeIPs`（IP 直保留，域名 `net.LookupHost` 解析，单条失败记 `Error` 不致命；IPv4/IPv6 分族返回）。
+- 执行：`proxy_nodes` ipset（hash:ip）动态灌入；`setupIPTables` 用 `-I` 把 `--match-set proxy_nodes dst --set-mark` 插到 `WAN_MANAGER` **链首**（第一优先级，覆盖运营商分流与 mwan3）。
+- 同步：`Manager.startProxySync` 启动时立即同步一次 + 按 `sync_interval` 定时刷新（订阅更新/节点变化自动生效）；API `GET/POST /api/v1/proxy-nodes` 查看状态/手动触发；Web 面板「策略路由」页新增「代理节点选路」区块。
+- 已知坑：路径可配置（ShellClash 安装目录不固定）；域名节点解析结果会漂移（靠定时同步兜底）；`syncProxyNodes` 需在持锁路径外取配置快照（曾因 RWMutex 重入死锁，已修）。
+
+### 3.3 批量优化（2026-08-03 全部落地）
+
+| 项 | 实现 |
+|---|---|
+| Web API 鉴权 | `config.toml` `[server] token`；除 health/version 外全部接口要求 Bearer / X-Wan-Manager-Token / query token（SSE 用）；前端 `window.fetch` 统一包装，401 时引导输入并存入 localStorage |
+| 账号密码登录 | `[server] username/password`（可叠加静态 token 作备用通道）；`POST /api/v1/auth/login` 签发 64 位会话 token（内存态，`session_ttl` 控制有效期，重启失效）；前端登录弹窗：401 响应 `auth_mode=login` 时自动弹出，登录成功刷新页面 |
+| 监听收敛 | `listen_addr` 支持 `"auto"`（启动自动扫描 br-lan/lan 等 LAN 接口的私网 IPv4 绑定，失败回退 `:8899`，代码默认值）；示例配置用 `192.168.1.1:8899` 固定写法 |
+| dnsmasq 域名分流 | `Rule.domains` + `routing.toml dnsmasq_conf_dir`；`writeDNSMasqConf` 生成 `ipset=/域名/rule_<set>` 片段并重启 dnsmasq；域名解析 IP 自动灌入规则集合，配合既有 iptables 生效 |
+| IPv6 双栈 | `enable_ipv6` 开关；`internal/routing/ipv6.go` 镜像 ipset(family inet6, `_v6` 后缀)/ip6tables/`ip -6 rule`；proxy 节点解析放开 IPv6（`v6_ip_count`） |
+| 游戏库定时更新 | main 起 7 天 ticker 调 `rules.UpdateFromGit`，更新后自动 Reload |
+| mwan3 端口展示 | `MWAN3Rule` 补 `dst_port/src_port`（兼容 uci 的 dest_port 字段与 list 形式），前端 mwan3 表格加端口列 |
+| 配置热重载 | main 起 10s ticker 检测 routing.toml mtime/size，变化自动 `LoadRoutingConfig` + `Reload` |
+| 日志轮转 | `-log-file` flag；1MB 上限，满后归档 `.1` 重建 |
+| 测试补强 | `manager_cmds_test.go`：mock 模式 `runCmd` 记录命令，断言 v4/v6/代理/域名规则的 ipset/iptables/ip rule 生成 |
+| 规则命中统计 | iptables 规则加 `--comment`（规则名/proxy_nodes/isp_*）；`GET /api/v1/routing/hits` 读 `iptables -L WAN_MANAGER -v -x -n` 计数；前端规则列表显示"命中 X 包 · Y" |
+| WAN 故障联动 | `Rule.backup_wan` 备 WAN；`internal/routing/health.go` 每 10s ping 各 WAN 网关，状态变化重建链；`effectiveWAN` 主在线用主/主挂用备/都挂回退主（交 mwan3 兜底）；未探测（开发环境）视为全在线；`GET /api/v1/routing` 返回 `wan_health`；前端出口列显示"wan1 → wan2"切换 |
+| 配置保存合并 | `SaveRoutingConfig` 保存前 `LoadRoutingConfig` 读最新文件 + `mergeRules` 合并（同名规则以内存为准、文件独有规则保留），避免 API 保存覆盖 vi 编辑（vi 新增规则 10s 内热重载进内存） |
+| 前端框架化 | `internal/web/` 拆为 index.html 骨架 + style.css + js/{core,dashboard,routing}.js（按功能：鉴权/基础设施、状态概览、策略路由），`web.go` embed 合并渲染（{{STYLE}}/{{JS_*}} 占位符替换），保持单二进制无构建链；`webcheck_test.go` 回归校验合并完整性 |
+| **Bug 修复** | ① `RoutingConfig`/`ISPConfig` 补 json tag（此前 API 返回 Go 大写字段名，前端 `config.rules` 恒为 undefined，规则列表一直显示不出）；② `sanitizeName` 纯中文名退化为 hash（此前多条中文规则 ipset 名撞成空串 `rule_`） |
+
 ---
 
 ## 4. 三路更新子系统

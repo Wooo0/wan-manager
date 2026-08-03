@@ -18,7 +18,12 @@ type Config struct {
 
 // ServerConfig 服务配置
 type ServerConfig struct {
-	ListenAddr string `toml:"listen_addr"`
+	ListenAddr  string `toml:"listen_addr"`
+	EnableLogin bool   `toml:"enable_login"` // 是否启用账号密码登录（默认 true）；false 时禁用登录框与首次初始化向导
+	Token       string `toml:"token"`        // 静态 API 访问 token（备用/管理员通道）；为空则跳过静态 token 校验
+	Username    string `toml:"username"`     // 账号密码登录：用户名（与 password 同时配置才启用登录）
+	Password    string `toml:"password"`     // 账号密码登录：密码（明文，登录成功后签发会话 token）
+	SessionTTL  int    `toml:"session_ttl"`  // 会话有效期（秒），默认 86400（24 小时）
 }
 
 // CollectorConfig 采集配置
@@ -43,7 +48,9 @@ type WANConfig struct {
 func DefaultConfig() *Config {
 	return &Config{
 		Server: ServerConfig{
-			ListenAddr: ":8899",
+			ListenAddr:  "auto", // auto = 自动检测 LAN IP 绑定（失败回退全接口）；也可写死如 "192.168.1.1:8899"
+			EnableLogin: true,   // 默认启用账号密码登录（未设置账号时引导首次初始化）
+			SessionTTL:  86400, // 默认会话有效期 24 小时
 		},
 		Collector: CollectorConfig{
 			Interval: 1,
@@ -77,4 +84,20 @@ func Load(path string) (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// SaveConfig 将配置写回 TOML 文件（供首次初始化等场景持久化服务端配置）。
+func SaveConfig(path string, cfg *Config) error {
+	if path == "" {
+		return fmt.Errorf("配置文件路径为空")
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		return fmt.Errorf("创建配置文件失败: %w", err)
+	}
+	defer f.Close()
+	if err := toml.NewEncoder(f).Encode(cfg); err != nil {
+		return fmt.Errorf("写入配置文件失败: %w", err)
+	}
+	return nil
 }

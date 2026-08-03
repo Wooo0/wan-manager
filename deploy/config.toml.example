@@ -1,6 +1,29 @@
 [server]
-# HTTP 服务监听地址
-listen_addr = ":8899"
+# HTTP 服务监听地址。
+#   - "auto"（最灵活，代码默认）：启动时自动检测路由器 LAN IP 并绑定（LAN IP 变了也无需改配置），检测失败回退全接口
+#   - 固定 IP：如 "192.168.1.1:8899"（只绑定该 IP，WAN 侧不可访问）
+#   - ":8899"：绑定所有接口（不推荐，需配合下方鉴权使用）
+listen_addr = "192.168.1.1:8899"
+
+# ---- 鉴权 ----
+
+# 账号密码登录总开关（默认 true）：
+#   true：启用账号密码登录；未配置 username/password 时，首次访问会引导设置（初始化向导）
+#   false：完全关闭账号密码登录（前端不弹登录框、不引导初始化），仅用下方 token 或完全开放
+enable_login = true
+
+# 方式一（推荐）：账号密码登录。配置后访问面板会弹出登录框，
+# 登录成功签发会话 token（内存态，重启失效；有效期见 session_ttl）。
+# 单用户场景无需记忆随机 token，换设备只需输账号密码。
+username = "admin"
+password = "请改成你的密码"
+# 会话有效期（秒），默认 86400（24 小时）
+session_ttl = 86400
+
+# 方式二：静态 token（可选，作为管理员/脚本备用通道；也可单独使用）。
+# 配置后所有 /api/v1/* 接口（除 health/version/login）均需携带
+# Authorization: Bearer <token> 或 X-Wan-Manager-Token: <token> 头，否则返回 401。
+token = ""
 
 [collector]
 # 数据采集间隔（秒）

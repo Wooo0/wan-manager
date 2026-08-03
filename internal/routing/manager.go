@@ -3,7 +3,9 @@ package routing
 import (
 	"context"
 	"fmt"
+	"hash/fnv"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,9 +22,12 @@ import (
 const cmdTimeout = 10 * time.Second
 
 // runCmd 执行外部命令并带超时保护，返回命令错误由调用方处理。
-// 如果命令在系统中不可用（开发/Mock 环境），直接返回 nil。
+// 如果命令在系统中不可用（开发/Mock 环境），直接返回 nil 并把命令记入 cmds（供测试断言）。
 func (m *Manager) runCmd(name string, args ...string) error {
 	if m.noSysTools {
+		m.cmdsMu.Lock()
+		m.cmds = append(m.cmds, strings.Join(append([]string{name}, args...), " "))
+		m.cmdsMu.Unlock()
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout)
@@ -55,15 +60,29 @@ type Manager struct {
 	ispDataSource map[string]ispdata.Source
 	gameRulesDir string
 	ispMappingRefresher func() map[string]string // 启动/重载时刷新 ISP 映射的回调
+
+	proxyStop    chan struct{}      // 停止代理节点定时同步的信号
+	proxyStopMu  sync.Mutex         // 保护 proxyStop 的启停
+	proxyResult  *ProxySyncResult   // 最近一次代理节点同步结果（供 API 展示）
+	proxyResultMu sync.Mutex        // 保护 proxyResult
+
+	cmds     []string // 开发/Mock 模式记录的命令（无系统工具时 runCmd 记录，供测试断言）
+	cmdsMu   sync.Mutex
+
+	wanHealth    map[string]bool // WAN 名 -> 在线状态（故障联动探测结果）
+	healthMu     sync.Mutex      // 保护 wanHealth
+	healthStop   chan struct{}   // 停止健康探测的信号
+	healthStopMu sync.Mutex      // 保护 healthStop 启停
 }
 
 // NewManager 创建策略路由管理器
 func NewManager(config *RoutingConfig, wanInterfaces []string) *Manager {
 	m := &Manager{
-		config:   config,
-		wanTable: make(map[string]int),
-		appSets:  make(map[string]string),
-		ispWAN:   make(map[string]string),
+		config:    config,
+		wanTable:  make(map[string]int),
+		appSets:   make(map[string]string),
+		ispWAN:    make(map[string]string),
+		wanHealth: make(map[string]bool),
 	}
 
 	// 检查 ipset 是否可用（Windows/开发环境跳过系统操作）
@@ -182,10 +201,37 @@ func (m *Manager) Start() error {
 		return fmt.Errorf("配置 ip rule 失败: %w", err)
 	}
 
+	// 3.5 IPv6 双栈通道（镜像 ip6tables + ip -6 rule）
+	if m.config.EnableV6 {
+		if err := m.createIPSetsV6(); err != nil {
+			return fmt.Errorf("创建 v6 ipset 失败: %w", err)
+		}
+		if err := m.setupIPTablesV6(); err != nil {
+			return fmt.Errorf("配置 ip6tables 失败: %w", err)
+		}
+		if err := m.setupIPRulesV6(); err != nil {
+			return fmt.Errorf("配置 ip -6 rule 失败: %w", err)
+		}
+		log.Println("IPv6 双栈分流已启用")
+	}
+
 	// 4. 注册 DPI 回调（检测器自身生命周期由 main 管理，
 	// 这样即使策略路由关闭，DPI 流仍可在前端展示）
 	if m.detector != nil {
 		m.detector.RegisterCallback(m.onFlowDetected)
+	}
+
+	// 5. 代理节点固定选路：立即同步一次并按配置间隔定时刷新
+	if m.config.Proxy.Enabled {
+		m.startProxySync()
+	}
+
+	// 6. WAN 健康探测与故障联动（主备自动切换）
+	m.startHealthMonitor()
+
+	// 7. 生成 dnsmasq 域名分流配置（ipset=/域名/集合），让 DNS 解析自动灌入规则 ipset
+	if err := m.writeDNSMasqConf(); err != nil {
+		log.Printf("生成 dnsmasq 域名分流配置失败: %v", err)
 	}
 
 	m.active = true
@@ -203,6 +249,15 @@ func (m *Manager) Stop() error {
 	}
 
 	log.Println("停止策略路由...")
+
+	// 0. 停止代理节点定时同步与 WAN 健康探测
+	m.stopProxySync()
+	m.stopHealthMonitor()
+
+	// 0.5 清理 IPv6 通道（先于 v4 的 ip rule 清理，互不干扰）
+	if m.config.EnableV6 {
+		m.cleanupV6()
+	}
 
 	// 1. 删除 ip rule
 	m.cleanupIPRules()
@@ -225,6 +280,11 @@ func (m *Manager) Reload(config *RoutingConfig) error {
 
 	// 先停止
 	if m.active {
+		m.stopProxySync()
+		m.stopHealthMonitor()
+		if m.config.EnableV6 {
+			m.cleanupV6()
+		}
 		m.cleanupIPRules()
 		m.cleanupIPTables()
 		m.cleanupIPSets()
@@ -244,6 +304,24 @@ func (m *Manager) Reload(config *RoutingConfig) error {
 		}
 		if err := m.setupIPRules(); err != nil {
 			return err
+		}
+		if config.EnableV6 {
+			if err := m.createIPSetsV6(); err != nil {
+				return err
+			}
+			if err := m.setupIPTablesV6(); err != nil {
+				return err
+			}
+			if err := m.setupIPRulesV6(); err != nil {
+				return err
+			}
+		}
+		if config.Proxy.Enabled {
+			m.startProxySync()
+		}
+		m.startHealthMonitor()
+		if err := m.writeDNSMasqConf(); err != nil {
+			log.Printf("生成 dnsmasq 域名分流配置失败: %v", err)
 		}
 		m.active = true
 		log.Println("策略路由重新加载成功")
@@ -301,6 +379,185 @@ func (m *Manager) gameIPSetName(rule Rule) string {
 	return "game_" + sanitizeName(key)
 }
 
+// setProxyResult 缓存最近一次代理节点同步结果（加锁）。
+func (m *Manager) setProxyResult(r *ProxySyncResult) {
+	m.proxyResultMu.Lock()
+	defer m.proxyResultMu.Unlock()
+	m.proxyResult = r
+}
+
+// GetProxyResult 返回最近一次代理节点同步结果；从未同步过返回 nil。
+func (m *Manager) GetProxyResult() *ProxySyncResult {
+	m.proxyResultMu.Lock()
+	defer m.proxyResultMu.Unlock()
+	if m.proxyResult == nil {
+		return nil
+	}
+	cp := *m.proxyResult
+	return &cp
+}
+
+// SyncProxyNodesNow 手动触发一次代理节点同步（幂等，不依赖路由是否启用，
+// 集合不存在或系统工具不可用时自动跳过灌入，仅缓存解析结果）。
+func (m *Manager) SyncProxyNodesNow() *ProxySyncResult {
+	m.mu.RLock()
+	pc := m.config.Proxy
+	tableNum := m.wanTable[pc.WAN]
+	m.mu.RUnlock()
+	return m.syncProxyNodesLocked(pc, tableNum)
+}
+
+// syncProxyNodesLocked 解析 ShellClash 配置 -> 解析节点 IP -> 灌入 proxy_nodes ipset。
+// 调用方须保证已持有 m.mu（读或写锁均可），pc/tableNum 为锁内取得的快照，
+// 避免在持锁路径（如 Start/Reload 已持写锁）内再次获取 RLock 造成 RWMutex 死锁。
+// 结果始终缓存，供 API / 前端展示。
+func (m *Manager) syncProxyNodesLocked(pc ProxyConfig, tableNum int) *ProxySyncResult {
+	result := &ProxySyncResult{ConfigPath: pc.ConfigPath, SyncedAt: time.Now()}
+	defer m.setProxyResult(result)
+
+	if pc.ConfigPath == "" {
+		result.Error = "未配置 ShellClash 配置文件路径（proxy.config_path）"
+		return result
+	}
+	servers, err := LoadShellClashServers(pc.ConfigPath)
+	if err != nil {
+		result.Error = err.Error()
+		return result
+	}
+	result.ServerCount = len(servers)
+	if result.ServerCount == 0 {
+		result.Error = "配置中未找到任何节点（proxies 为空）"
+		return result
+	}
+
+	v4ips, v6ips, nodes := resolveNodeIPs(servers, net.DefaultResolver.LookupHost)
+	result.Nodes = nodes
+	result.IPCount = len(v4ips)
+	result.V6IPCount = len(v6ips)
+
+	if tableNum == 0 {
+		result.Error = fmt.Sprintf("目标 WAN %q 未配置，规则不会生效（仅展示解析结果）", pc.WAN)
+		return result
+	}
+	if len(v4ips) == 0 && len(v6ips) == 0 {
+		result.Error = "未能解析出任何节点地址"
+		return result
+	}
+
+	// 灌入 ipset（集合不存在或系统工具不可用时 runCmd 内部处理/跳过）
+	if len(v4ips) > 0 {
+		m.runCmd("ipset", "flush", proxySetName)
+		for _, ip := range v4ips {
+			m.runCmd("ipset", "add", proxySetName, ip, "-exist")
+		}
+	}
+	// IPv6 节点集合（仅双栈启用时存在；不存在时 runCmd 失败被跳过）
+	if len(v6ips) > 0 {
+		m.runCmd("ipset", "flush", v6set(proxySetName))
+		for _, ip := range v6ips {
+			m.runCmd("ipset", "add", v6set(proxySetName), cidrV6(ip), "-exist")
+		}
+	}
+	log.Printf("代理节点同步: %d 个节点 server -> IPv4 %d 个 / IPv6 %d 个（走 %s, mark %d）", result.ServerCount, result.IPCount, result.V6IPCount, pc.WAN, tableNum)
+	return result
+}
+
+// startProxySync 启动代理节点同步：立即同步一次，并按配置间隔起定时器。
+// 注意：调用方（Start/Reload）已持有 m.mu 写锁，此处不得再获取锁。
+func (m *Manager) startProxySync() {
+	m.stopProxySync()
+	pc := m.config.Proxy
+	tableNum := m.wanTable[pc.WAN]
+	m.syncProxyNodesLocked(pc, tableNum)
+	interval := pc.SyncInterval
+	if interval <= 0 {
+		return
+	}
+	m.proxyStopMu.Lock()
+	m.proxyStop = make(chan struct{})
+	stop := m.proxyStop
+	m.proxyStopMu.Unlock()
+	go func() {
+		t := time.NewTicker(time.Duration(interval) * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-t.C:
+				// 定时触发：在锁内取快照后再解析，避免持锁做 DNS/IO
+				m.mu.RLock()
+				pc := m.config.Proxy
+				tableNum := m.wanTable[pc.WAN]
+				m.mu.RUnlock()
+				m.syncProxyNodesLocked(pc, tableNum)
+			}
+		}
+	}()
+	log.Printf("代理节点定时同步已启动（间隔 %d 秒）", interval)
+}
+
+// stopProxySync 停止代理节点定时同步。
+func (m *Manager) stopProxySync() {
+	m.proxyStopMu.Lock()
+	defer m.proxyStopMu.Unlock()
+	if m.proxyStop != nil {
+		close(m.proxyStop)
+		m.proxyStop = nil
+	}
+}
+
+// dnsmasqDomainConfs 生成 dnsmasq 域名分流指令（ipset=/域名/集合）。
+// 域名解析到的 IP 会被 dnsmasq 自动灌入规则 ipset，配合已有 iptables MARK 规则生效。
+func (m *Manager) dnsmasqDomainConfs() []string {
+	var lines []string
+	for _, rule := range m.config.Rules {
+		if !rule.Enabled || len(rule.Domains) == 0 {
+			continue
+		}
+		if m.wanTable[rule.WAN] == 0 {
+			continue
+		}
+		setName := fmt.Sprintf("rule_%s", sanitizeName(rule.Name))
+		for _, d := range rule.Domains {
+			d = strings.TrimSpace(d)
+			if d == "" {
+				continue
+			}
+			lines = append(lines, fmt.Sprintf("ipset=/%s/%s", d, setName))
+		}
+	}
+	return lines
+}
+
+// writeDNSMasqConf 将域名分流规则写入 dnsmasq 配置目录并重启 dnsmasq 生效。
+// dnsmasq_conf_dir 未配置时跳过（不做域名分流）。无域名规则时写空文件并同样重启，
+// 保证旧配置被清掉（否则删除规则后分流仍残留）。
+func (m *Manager) writeDNSMasqConf() error {
+	dir := m.config.DNSMasqDir
+	if dir == "" {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("创建 dnsmasq 配置目录失败: %w", err)
+	}
+	path := filepath.Join(dir, "wan-manager.conf")
+	lines := m.dnsmasqDomainConfs()
+	content := ""
+	if len(lines) > 0 {
+		content = "# Generated by wan-manager — 域名分流规则，请勿手动编辑\n" + strings.Join(lines, "\n") + "\n"
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		return fmt.Errorf("写入 dnsmasq 配置失败: %w", err)
+	}
+	if len(lines) > 0 {
+		log.Printf("dnsmasq 域名分流: 写入 %d 条规则 -> %s", len(lines), path)
+	}
+	// 重启 dnsmasq 使配置生效（OpenWrt 惯例；命令不可用/开发环境由 runCmd 跳过）
+	m.runCmd("/etc/init.d/dnsmasq", "restart")
+	return nil
+}
+
 // createIPSets 创建 ipset 集合
 func (m *Manager) createIPSets() error {
 	// 为每个 WAN 口创建 ipset
@@ -311,6 +568,15 @@ func (m *Manager) createIPSets() error {
 			return fmt.Errorf("创建 ipset %s 失败: %w", setName, err)
 		}
 		log.Printf("创建 ipset: %s", setName)
+	}
+
+	// 为代理节点创建 ipset（hash:ip，内容由 syncProxyNodes 动态灌入）
+	if m.config.Proxy.Enabled {
+		if err := m.runCmd("ipset", "create", proxySetName, "hash:ip", "-exist"); err != nil {
+			return fmt.Errorf("创建 ipset %s 失败: %w", proxySetName, err)
+		}
+		m.runCmd("ipset", "flush", proxySetName)
+		log.Printf("创建 ipset: %s (代理节点，动态填充)", proxySetName)
 	}
 
 	// 为运营商 IP 创建 ipset
@@ -391,16 +657,48 @@ func (m *Manager) createIPSets() error {
 	return nil
 }
 
+// commentArg 生成 iptables comment 匹配参数（用于命中统计与规则标识）。
+// comment 内容去掉引号避免破坏 shell 引用。
+func commentArg(name string) string {
+	name = strings.ReplaceAll(name, `"`, "")
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ""
+	}
+	return fmt.Sprintf(`-m comment --comment "%s"`, name)
+}
+
 // setupIPTables 配置 iptables 规则
 func (m *Manager) setupIPTables() error {
 	// 创建自定义链
 	m.runCmd("iptables", "-t", "mangle", "-N", "WAN_MANAGER")
 	m.runCmd("iptables", "-t", "mangle", "-F", "WAN_MANAGER")
 
-	// 将自定义链插入到 PREROUTING
+	// 将自定义链插入到 PREROUTING（LAN 转发流量）
 	m.runCmd("iptables", "-t", "mangle", "-I", "PREROUTING", "-j", "WAN_MANAGER")
+	// 同时挂 OUTPUT：路由器本地进程（如 ShellClash 透明代理 TPROXY/TUN）发起的连接
+	// 走 OUTPUT 链而非 PREROUTING——若不挂 OUTPUT，proxy_nodes 等规则对"到代理节点的
+	// 连接"不生效（fwmark 选路对本地流量同样适用）。
+	m.runCmd("iptables", "-t", "mangle", "-I", "OUTPUT", "-j", "WAN_MANAGER")
 
-	// 为每个自定义/应用/游戏规则添加 MARK
+	// 代理节点固定选路：第一优先级，插在链首（覆盖运营商分流与其它规则）。
+	// 匹配 proxy_nodes 集合的目的 IP 直接 MARK 到指定 WAN 的路由表。
+	if m.config.Proxy.Enabled {
+		targetWAN := m.effectiveWAN(m.config.Proxy.WAN, "")
+		tableNum := m.wanTable[targetWAN]
+		if tableNum == 0 {
+			log.Printf("代理节点选路跳过: 未知的 WAN 口 %q", m.config.Proxy.WAN)
+		} else {
+			cmd := fmt.Sprintf("iptables -t mangle -I WAN_MANAGER -m set --match-set %s dst -j MARK --set-mark %d %s", proxySetName, tableNum, commentArg("proxy_nodes"))
+			if err := m.runCmd("sh", "-c", cmd); err != nil {
+				log.Printf("添加代理节点选路规则失败: %v", err)
+			} else {
+				log.Printf("代理节点选路: 节点流量 -> %s (mark %d)", targetWAN, tableNum)
+			}
+		}
+	}
+
+	// 为每个自定义/应用/游戏规则添加 MARK（主 WAN 离线时自动切备 WAN）
 	for _, rule := range m.config.Rules {
 		if !rule.Enabled {
 			continue
@@ -409,17 +707,22 @@ func (m *Manager) setupIPTables() error {
 		if rule.Type == "game" {
 			setName = m.gameIPSetName(rule)
 		}
-		tableNum := m.wanTable[rule.WAN]
+		targetWAN := m.effectiveWAN(rule.WAN, rule.BackupWAN)
+		tableNum := m.wanTable[targetWAN]
 		if tableNum == 0 {
 			log.Printf("未知的 WAN 口: %s", rule.WAN)
 			continue
 		}
 		// 匹配 ipset 后打 mark
-		cmd := fmt.Sprintf("iptables -t mangle -A WAN_MANAGER -m set --match-set %s dst -j MARK --set-mark %d", setName, tableNum)
+		cmd := fmt.Sprintf("iptables -t mangle -A WAN_MANAGER -m set --match-set %s dst -j MARK --set-mark %d %s", setName, tableNum, commentArg(rule.Name))
 		if err := m.runCmd("sh", "-c", cmd); err != nil {
 			return fmt.Errorf("添加 iptables 规则失败: %w", err)
 		}
-		log.Printf("添加规则: %s -> %s (mark %d)", rule.Name, rule.WAN, tableNum)
+		if targetWAN != rule.WAN {
+			log.Printf("添加规则: %s -> %s（主 %s 离线，切备） (mark %d)", rule.Name, targetWAN, rule.WAN, tableNum)
+		} else {
+			log.Printf("添加规则: %s -> %s (mark %d)", rule.Name, targetWAN, tableNum)
+		}
 	}
 
 	// 运营商分流规则（映射由启动时检测得到，避免写死 wan1/wan2）
@@ -458,7 +761,7 @@ func (m *Manager) setupIPTables() error {
 			if tableNum == 0 {
 				continue
 			}
-			cmd := fmt.Sprintf("iptables -t mangle -A WAN_MANAGER -m set --match-set %s dst -j MARK --set-mark %d", setName, tableNum)
+			cmd := fmt.Sprintf("iptables -t mangle -A WAN_MANAGER -m set --match-set %s dst -j MARK --set-mark %d %s", setName, tableNum, commentArg("isp_"+op))
 			if err := m.runCmd("sh", "-c", cmd); err != nil {
 				log.Printf("添加运营商分流规则失败: %v", err)
 			} else {
@@ -476,7 +779,7 @@ func (m *Manager) setupIPTables() error {
 					"-m set ! --match-set isp_telecom dst "+
 					"-m set ! --match-set isp_unicom dst "+
 					"-m set ! --match-set isp_mobile dst "+
-					"-j MARK --set-mark %d", tableNum)
+					"-j MARK --set-mark %d %s", tableNum, commentArg("isp_unmatched"))
 				if err := m.runCmd("sh", "-c", cmd); err != nil {
 					log.Printf("添加运营商未匹配出口规则失败: %v", err)
 				} else {
@@ -550,6 +853,7 @@ func (m *Manager) cleanupIPRules() {
 // cleanupIPTables 清理 iptables 规则
 func (m *Manager) cleanupIPTables() {
 	m.runCmd("iptables", "-t", "mangle", "-D", "PREROUTING", "-j", "WAN_MANAGER")
+	m.runCmd("iptables", "-t", "mangle", "-D", "OUTPUT", "-j", "WAN_MANAGER")
 	m.runCmd("iptables", "-t", "mangle", "-F", "WAN_MANAGER")
 	m.runCmd("iptables", "-t", "mangle", "-X", "WAN_MANAGER")
 }
@@ -560,6 +864,7 @@ func (m *Manager) cleanupIPSets() {
 		setName := fmt.Sprintf("wan_%s", wan)
 		m.runCmd("ipset", "destroy", setName)
 	}
+	m.runCmd("ipset", "destroy", proxySetName)
 	for _, name := range []string{"isp_telecom", "isp_unicom", "isp_mobile"} {
 		m.runCmd("ipset", "destroy", name)
 	}
@@ -573,7 +878,8 @@ func (m *Manager) cleanupIPSets() {
 	}
 }
 
-// sanitizeName 清理名称（用于 ipset 名称）
+// sanitizeName 清理名称（用于 ipset 名称）。
+// 名称全为非 ASCII（如纯中文）时退化为 hash，避免多条规则 ipset 名撞成空串互相冲突。
 func sanitizeName(name string) string {
 	name = strings.ToLower(name)
 	name = strings.ReplaceAll(name, " ", "_")
@@ -587,6 +893,11 @@ func sanitizeName(name string) string {
 	}
 	if len(result) > 20 {
 		result = result[:20]
+	}
+	if len(result) == 0 {
+		h := fnv.New32a()
+		h.Write([]byte(name))
+		return fmt.Sprintf("r%08x", h.Sum32())
 	}
 	return string(result)
 }

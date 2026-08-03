@@ -1,6 +1,8 @@
 package api
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -8,9 +10,12 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/Wooo0/wan-manager/internal/collector"
+	"github.com/Wooo0/wan-manager/internal/config"
 	"github.com/Wooo0/wan-manager/internal/dpi"
 	"github.com/Wooo0/wan-manager/internal/routing"
 	"github.com/Wooo0/wan-manager/internal/rules"
@@ -24,6 +29,14 @@ type APIHandler struct {
 	routingManager  *routing.Manager
 	version         string
 	routingCfgPath  string // 路由配置文件路径，用于持久化
+	configPath      string // 主配置文件路径（首次初始化时写入 username/password）
+	enableLogin     bool   // 账号密码登录总开关
+	token           string // 静态 API 访问 token（备用通道）；为空则跳过
+	username        string // 账号密码登录（enableLogin 且两者同时配置才生效）
+	password        string
+	sessionTTL      time.Duration
+	sessions        map[string]time.Time // 会话 token -> 过期时间（内存态，重启失效）
+	sessionsMu      sync.Mutex
 }
 
 // SummaryResponse 汇总响应
@@ -55,35 +68,385 @@ func (h *APIHandler) reloadAndSave(cfg *routing.RoutingConfig) error {
 }
 
 // NewAPIHandler 创建 API 处理器
-func NewAPIHandler(wc *collector.WANCollector, cc *collector.ClientCollector, rm *routing.Manager, version string, routingCfgPath string) *APIHandler {
+func NewAPIHandler(wc *collector.WANCollector, cc *collector.ClientCollector, rm *routing.Manager, version string, routingCfgPath string, configPath string, enableLogin bool, token string, username string, password string, sessionTTL int) *APIHandler {
+	if sessionTTL <= 0 {
+		sessionTTL = 86400 // 默认 24 小时
+	}
 	return &APIHandler{
 		wanCollector:    wc,
 		clientCollector: cc,
 		routingManager:  rm,
 		version:         version,
 		routingCfgPath:  routingCfgPath,
+		configPath:      configPath,
+		enableLogin:     enableLogin,
+		token:           token,
+		username:        username,
+		password:        password,
+		sessionTTL:      time.Duration(sessionTTL) * time.Second,
+		sessions:        make(map[string]time.Time),
 	}
+}
+
+// loginConfigured 账号密码登录是否已配置完整（开关打开且账号密码齐备）。
+func (h *APIHandler) loginConfigured() bool {
+	return h.enableLogin && h.username != "" && h.password != ""
+}
+
+// authEnabled 是否配置了任意一种鉴权。
+func (h *APIHandler) authEnabled() bool {
+	return h.token != "" || h.loginConfigured()
+}
+
+// needsSetup 是否处于"未初始化"状态：账号密码登录开启、但任何凭据都没配置，
+// 需要引导首次设置。enable_login=false（用户显式关闭登录）时不引导。
+func (h *APIHandler) needsSetup() bool {
+	return h.enableLogin && h.token == "" && h.username == "" && h.password == ""
+}
+
+// authMode 返回当前鉴权模式（供前端决定弹登录框还是输 token）。
+func (h *APIHandler) authMode() string {
+	if h.loginConfigured() {
+		return "login"
+	}
+	return "token"
+}
+
+// issueSession 签发一个会话 token 并登记过期时间。
+func (h *APIHandler) issueSession() (string, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	sess := hex.EncodeToString(buf)
+	h.sessionsMu.Lock()
+	h.sessions[sess] = time.Now().Add(h.sessionTTL)
+	h.sessionsMu.Unlock()
+	return sess, nil
+}
+
+// isValidSession 校验会话 token 是否有效且未过期。
+func (h *APIHandler) isValidSession(t string) bool {
+	if t == "" || !h.loginConfigured() {
+		return false
+	}
+	h.sessionsMu.Lock()
+	defer h.sessionsMu.Unlock()
+	exp, ok := h.sessions[t]
+	if !ok {
+		return false
+	}
+	if time.Now().After(exp) {
+		delete(h.sessions, t)
+		return false
+	}
+	return true
+}
+
+// extractCredential 从请求提取凭据：Authorization: Bearer / X-Wan-Manager-Token / query token（SSE）。
+func extractCredential(r *http.Request) string {
+	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+		return strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+	}
+	if v := r.Header.Get("X-Wan-Manager-Token"); v != "" {
+		return v
+	}
+	return r.URL.Query().Get("token")
+}
+
+// authMiddleware 鉴权守卫：
+//   - 未初始化（无任何凭据）→ 业务接口返回 403 needs_setup，引导前端进入首次设置页；
+//   - 已配置任意鉴权 → 校验静态 token 或会话 token，否则 401；
+//   - 未配置任何鉴权 → 放行（向后兼容，仅建议内网开发环境）。
+func (h *APIHandler) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if h.needsSetup() {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusForbidden)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"message":     "系统尚未初始化，请先设置管理员账号密码",
+				"needs_setup": true,
+			})
+			return
+		}
+		if !h.authEnabled() {
+			next(w, r)
+			return
+		}
+		provided := extractCredential(r)
+		if h.token != "" && provided == h.token {
+			next(w, r)
+			return
+		}
+		if h.isValidSession(provided) {
+			next(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusUnauthorized)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"message":       "未授权：请登录或提供有效的访问凭据",
+			"auth_required": true,
+			"auth_mode":     h.authMode(),
+		})
+	}
+}
+
+// handleLogin 账号密码登录：校验后签发会话 token。
+func (h *APIHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !h.enableLogin {
+		w.WriteHeader(http.StatusForbidden)
+		json.NewEncoder(w).Encode(map[string]string{"message": "账号密码登录已关闭（config.toml 的 [server] enable_login = false），请使用静态 token 或检查配置"})
+		return
+	}
+	if h.username == "" || h.password == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"message": "未启用账号密码登录（需在 config.toml 配置 [server] username/password）"})
+		return
+	}
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"message": "请求格式错误"})
+		return
+	}
+	if req.Username != h.username || req.Password != h.password {
+		w.WriteHeader(http.StatusUnauthorized)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"message": "用户名或密码错误",
+			"auth_mode": "login",
+		})
+		return
+	}
+	// 签发会话 token（32 字节随机 hex）
+	sess, err := h.issueSession()
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"message": "签发会话失败"})
+		return
+	}
+	log.Printf("登录成功: %s", h.username)
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"message":    "登录成功",
+		"token":      sess,
+		"expires_in": int(h.sessionTTL.Seconds()),
+	})
+}
+
+// handleSetupStatus 返回是否需要首次初始化。
+func (h *APIHandler) handleSetupStatus(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"needs_setup": h.needsSetup(),
+		"version":     h.version,
+	})
+}
+
+// handleSetup 首次初始化：设置管理员账号密码并持久化到 config.toml，随后自动登录。
+// 仅在未初始化状态可用；一旦设置完成即锁定。
+func (h *APIHandler) handleSetup(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !h.needsSetup() {
+		w.WriteHeader(http.StatusForbidden)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"message": "系统已完成初始化，如需修改请编辑 config.toml 或直接使用现有凭据",
+		})
+		return
+	}
+	var req struct {
+		Username        string `json:"username"`
+		Password        string `json:"password"`
+		ConfirmPassword string `json:"confirm_password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"message": "请求格式错误"})
+		return
+	}
+	req.Username = strings.TrimSpace(req.Username)
+	if len(req.Username) < 2 {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"message": "用户名至少 2 个字符"})
+		return
+	}
+	if len(req.Password) < 6 {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"message": "密码至少 6 个字符"})
+		return
+	}
+	if req.Password != req.ConfirmPassword {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"message": "两次输入的密码不一致"})
+		return
+	}
+
+	// 持久化到主配置（重新加载避免覆盖其它字段）
+	cfg, err := config.Load(h.configPath)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"message": "读取配置失败: " + err.Error()})
+		return
+	}
+	cfg.Server.Username = req.Username
+	cfg.Server.Password = req.Password
+	if err := config.SaveConfig(h.configPath, cfg); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"message": "保存配置失败: " + err.Error()})
+		return
+	}
+	// 更新内存态并签发会话（自动登录）
+	h.username = req.Username
+	h.password = req.Password
+	sess, err := h.issueSession()
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"message": "签发会话失败"})
+		return
+	}
+	log.Printf("首次初始化完成，管理员账号已创建: %s", h.username)
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"message":    "初始化成功",
+		"token":      sess,
+		"expires_in": int(h.sessionTTL.Seconds()),
+	})
+}
+
+// handleSecurity 账号与安全设置（需已登录）：
+//   - GET：返回 enable_login / username / has_token / session_ttl（token 不回显明文）
+//   - POST：可提交 enable_login / username / password(+confirm_password) / token 的任意组合，
+//     持久化到 config.toml 并同步更新内存态；改密码后当前会话保持有效，下次登录用新密码。
+func (h *APIHandler) handleSecurity(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	switch r.Method {
+	case http.MethodGet:
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"enable_login": h.enableLogin,
+			"username":     h.username,
+			"has_token":    h.token != "",
+			"session_ttl":  int(h.sessionTTL.Seconds()),
+		})
+		return
+	case http.MethodPost:
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req struct {
+		EnableLogin     *bool  `json:"enable_login"`
+		Username        string `json:"username"`
+		Password        string `json:"password"`
+		ConfirmPassword string `json:"confirm_password"`
+		Token           *string `json:"token"` // 非空=设置；配合 clear_token 清除
+		ClearToken      bool   `json:"clear_token"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"message": "请求格式错误"})
+		return
+	}
+
+	cfg, err := config.Load(h.configPath)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"message": "读取配置失败: " + err.Error()})
+		return
+	}
+
+	changed := false
+	if req.EnableLogin != nil {
+		cfg.Server.EnableLogin = *req.EnableLogin
+		h.enableLogin = *req.EnableLogin
+		changed = true
+	}
+	if req.Username != "" {
+		cfg.Server.Username = strings.TrimSpace(req.Username)
+		h.username = cfg.Server.Username
+		changed = true
+	}
+	if req.Password != "" {
+		if req.Password != req.ConfirmPassword {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]string{"message": "两次输入的密码不一致"})
+			return
+		}
+		if len(req.Password) < 6 {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]string{"message": "密码至少 6 个字符"})
+			return
+		}
+		cfg.Server.Password = req.Password
+		h.password = req.Password
+		changed = true
+	}
+	if req.Token != nil {
+		cfg.Server.Token = strings.TrimSpace(*req.Token)
+		h.token = cfg.Server.Token
+		changed = true
+	} else if req.ClearToken {
+		cfg.Server.Token = ""
+		h.token = ""
+		changed = true
+	}
+
+	if !changed {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"message": "没有需要保存的变更"})
+		return
+	}
+	if err := config.SaveConfig(h.configPath, cfg); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"message": "保存配置失败: " + err.Error()})
+		return
+	}
+	log.Printf("安全设置已更新（enable_login=%v, username=%q, has_token=%v）", h.enableLogin, h.username, h.token != "")
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"message":      "安全设置已保存",
+		"enable_login": h.enableLogin,
+		"username":     h.username,
+		"has_token":    h.token != "",
+	})
 }
 
 // RegisterRoutes 注册路由
 func (h *APIHandler) RegisterRoutes(mux *http.ServeMux) {
-	// Web 界面
+	// Web 界面（无需鉴权，凭据校验在 API 层）
 	mux.HandleFunc("/", h.handleRoot)
 
-	// API 接口
+	// 免鉴权接口
 	mux.HandleFunc("/api/v1/version", h.handleVersion)
-	mux.HandleFunc("/api/v1/summary", h.handleSummary)
-	mux.HandleFunc("/api/v1/wan", h.handleWAN)
-	mux.HandleFunc("/api/v1/clients", h.handleClients)
 	mux.HandleFunc("/api/v1/health", h.handleHealth)
-	mux.HandleFunc("/api/v1/routing", h.handleRouting)
-	mux.HandleFunc("/api/v1/apps/catalog", h.handleAppCatalog)
-	mux.HandleFunc("/api/v1/dpi/flows", h.handleDPIFlows)
-	mux.HandleFunc("/api/v1/isp/logo", h.handleISPLogo)
-	mux.HandleFunc("/api/v1/game-library", h.handleGameLibrary)
-	mux.HandleFunc("/api/v1/game-library/update", h.handleGameLibraryUpdate)
-	mux.HandleFunc("/api/v1/events", h.handleEvents)
-	mux.HandleFunc("/api/v1/wan/latency", h.handleWANLatency)
+	mux.HandleFunc("/api/v1/auth/login", h.handleLogin)
+	mux.HandleFunc("/api/v1/setup/status", h.handleSetupStatus)
+	mux.HandleFunc("/api/v1/setup", h.handleSetup)
+
+	// API 接口（未配置任何鉴权时全部放行）
+	mux.HandleFunc("/api/v1/summary", h.authMiddleware(h.handleSummary))
+	mux.HandleFunc("/api/v1/wan", h.authMiddleware(h.handleWAN))
+	mux.HandleFunc("/api/v1/clients", h.authMiddleware(h.handleClients))
+	mux.HandleFunc("/api/v1/routing", h.authMiddleware(h.handleRouting))
+	mux.HandleFunc("/api/v1/routing/hits", h.authMiddleware(h.handleRoutingHits))
+	mux.HandleFunc("/api/v1/apps/catalog", h.authMiddleware(h.handleAppCatalog))
+	mux.HandleFunc("/api/v1/dpi/flows", h.authMiddleware(h.handleDPIFlows))
+	mux.HandleFunc("/api/v1/isp/logo", h.authMiddleware(h.handleISPLogo))
+	mux.HandleFunc("/api/v1/game-library", h.authMiddleware(h.handleGameLibrary))
+	mux.HandleFunc("/api/v1/game-library/update", h.authMiddleware(h.handleGameLibraryUpdate))
+	mux.HandleFunc("/api/v1/proxy-nodes", h.authMiddleware(h.handleProxyNodes))
+	mux.HandleFunc("/api/v1/security", h.authMiddleware(h.handleSecurity))
+	mux.HandleFunc("/api/v1/events", h.authMiddleware(h.handleEvents))
+	mux.HandleFunc("/api/v1/wan/latency", h.authMiddleware(h.handleWANLatency))
 }
 
 // handleVersion 返回版本信息
@@ -92,6 +455,35 @@ func (h *APIHandler) handleVersion(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]string{
 		"version": h.version,
 	})
+}
+
+// handleProxyNodes 代理节点固定选路：GET 返回配置与最近同步结果，POST 手动触发一次同步。
+func (h *APIHandler) handleProxyNodes(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+
+	if h.routingManager == nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"message": "路由管理器未初始化"})
+		return
+	}
+
+	switch r.Method {
+	case "GET":
+		cfg := h.routingManager.GetConfigCopy()
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"enabled":       cfg.Proxy.Enabled,
+			"config_path":   cfg.Proxy.ConfigPath,
+			"wan":           cfg.Proxy.WAN,
+			"sync_interval": cfg.Proxy.SyncInterval,
+			"result":        h.routingManager.GetProxyResult(),
+		})
+	case "POST":
+		result := h.routingManager.SyncProxyNodesNow()
+		json.NewEncoder(w).Encode(map[string]interface{}{"result": result})
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
 }
 
 // handleRoot 根路径返回 Web 管理界面
@@ -171,9 +563,22 @@ func (h *APIHandler) handleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleRouting 处理路由相关请求
-func (h *APIHandler) handleRouting(w http.ResponseWriter, r *http.Request) {
+// handleRoutingHits 返回每条分流规则的命中统计（包数/字节数）。
+func (h *APIHandler) handleRoutingHits(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if h.routingManager == nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"message": "路由管理器未初始化"})
+		return
+	}
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"hits":  h.routingManager.ReadRuleHits(),
+		"time":  time.Now(),
+	})
+}
+
+// handleRouting 处理路由相关请求
+func (h *APIHandler) handleRouting(w http.ResponseWriter, r *http.Request) {	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 
 	switch r.Method {
@@ -246,6 +651,8 @@ func (h *APIHandler) handleGetRouting(w http.ResponseWriter, r *http.Request) {
 		result["active"] = h.routingManager.IsActive()
 		result["isp_enabled"] = cfgCopy.ISP.Enabled
 		result["isp_unmatched"] = cfgCopy.ISP.Unmatched
+		result["wan_health"] = h.routingManager.GetWANHealth()
+		result["conflicts"] = routing.CheckRuleConflicts(cfgCopy.Rules)
 
 		// 运营商 IP 段可视化：count 取已合并进配置的段数，source 取启动时记录的来源（remote/local/empty）
 		ispSegments := map[string]interface{}{}
@@ -337,6 +744,65 @@ func (h *APIHandler) handlePostRouting(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 代理节点选路设置（proxy_enabled / proxy_wan / proxy_config_path 可单独或同时提交）
+	proxyVal, hasProxy := raw["proxy_enabled"]
+	proxyWANVal, hasProxyWAN := raw["proxy_wan"]
+	proxyPathVal, hasProxyPath := raw["proxy_config_path"]
+	if hasProxy || hasProxyWAN || hasProxyPath {
+		cfg := h.routingManager.GetConfigCopy()
+		if hasProxy {
+			enabled, ok := proxyVal.(bool)
+			if !ok {
+				w.WriteHeader(http.StatusBadRequest)
+				json.NewEncoder(w).Encode(map[string]string{
+					"message": "proxy_enabled 参数必须是布尔值",
+				})
+				return
+			}
+			cfg.Proxy.Enabled = enabled
+		}
+		if hasProxyWAN {
+			wan, ok := proxyWANVal.(string)
+			if !ok {
+				w.WriteHeader(http.StatusBadRequest)
+				json.NewEncoder(w).Encode(map[string]string{
+					"message": "proxy_wan 参数必须是字符串",
+				})
+				return
+			}
+			cfg.Proxy.WAN = wan
+		}
+		if hasProxyPath {
+			p, ok := proxyPathVal.(string)
+			if !ok {
+				w.WriteHeader(http.StatusBadRequest)
+				json.NewEncoder(w).Encode(map[string]string{
+					"message": "proxy_config_path 参数必须是字符串",
+				})
+				return
+			}
+			cfg.Proxy.ConfigPath = p
+		}
+		if err := h.reloadAndSave(cfg); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]string{
+				"message": "代理节点选路设置失败: " + err.Error(),
+			})
+			return
+		}
+		// 设置变更后立即同步一次，让节点 IP 尽快生效（未启用路由时仅缓存解析结果）
+		if cfg.Proxy.Enabled {
+			h.routingManager.SyncProxyNodesNow()
+		}
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"message":           "代理节点选路设置已保存",
+			"proxy_enabled":     cfg.Proxy.Enabled,
+			"proxy_wan":         cfg.Proxy.WAN,
+			"proxy_config_path": cfg.Proxy.ConfigPath,
+		})
+		return
+	}
+
 	// 如果有 enabled 字段但没有 name 字段，说明是开关切换
 	if enabledVal, hasEnabled := raw["enabled"]; hasEnabled {
 		if _, hasName := raw["name"]; !hasName {
@@ -382,6 +848,9 @@ func (h *APIHandler) handlePostRouting(w http.ResponseWriter, r *http.Request) {
 	if v, ok := raw["wan"].(string); ok {
 		rule.WAN = v
 	}
+	if v, ok := raw["backup_wan"].(string); ok {
+		rule.BackupWAN = v
+	}
 	if v, ok := raw["type"].(string); ok {
 		rule.Type = v
 	}
@@ -401,6 +870,13 @@ func (h *APIHandler) handlePostRouting(w http.ResponseWriter, r *http.Request) {
 	}
 	if v, ok := raw["game"].(string); ok {
 		rule.Game = v
+	}
+	if domains, ok := raw["domains"].([]interface{}); ok {
+		for _, d := range domains {
+			if s, ok := d.(string); ok {
+				rule.Domains = append(rule.Domains, s)
+			}
+		}
 	}
 
 	if rule.Name == "" {
@@ -438,6 +914,7 @@ func (h *APIHandler) handlePostRouting(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"message": "规则添加成功",
 		"rule":    rule,
+		"warnings": routing.CheckRuleConflicts(cfg.Rules),
 	})
 }
 
@@ -508,8 +985,9 @@ func (h *APIHandler) handlePutRouting(w http.ResponseWriter, r *http.Request) {
 	}
 
 	json.NewEncoder(w).Encode(map[string]interface{}{
-		"message": "规则更新成功",
-		"rule":    updatedRule,
+		"message":  "规则更新成功",
+		"rule":     updatedRule,
+		"warnings": routing.CheckRuleConflicts(cfg.Rules),
 	})
 }
 

@@ -52,3 +52,25 @@ game = "GenshinImpact.exe_SSTAP"   # 对应 rules/game/GenshinImpact.exe_SSTAP.r
 
 game_rules_dir = "rules/game"
 
+# 代理节点固定选路（第一优先级，插在 WAN_MANAGER 链首，覆盖运营商分流与 mwan3 负载均衡）。
+# 原理：解析 ShellClash 的 config.yaml（proxies 段的 server 字段），把节点 IP 灌入 ipset，
+# 命中的流量（即"到代理节点的连接"）固定走指定 WAN——保证代理节点走质量最好的那条宽带。
+# 节点 server 为域名时会自动 DNS 解析成 IP；订阅更新/节点变化后由定时同步自动刷新。
+[proxy]
+enabled = false
+# ShellClash 配置文件路径（默认 /etc/ShellClash/config.yaml，可改成实际安装目录）
+config_path = "/etc/ShellClash/config.yaml"
+# 节点流量固定走的 WAN 名（需在 [[wan]] 中定义）
+wan = "wan1"
+# 定时同步间隔（秒）；<=0 表示仅启动时与手动点击"立即同步"时刷新
+sync_interval = 300
+
+# dnsmasq 域名分流：自定义规则里填 domains 后，解析到的 IP 会被 dnsmasq 自动灌入规则 ipset，
+# 实现"按域名分流"（如 Netflix 走 WAN2）。需路由器用 dnsmasq 做 DNS 且此目录被 conf-dir 加载。
+# 留空则不生成域名规则配置。OpenWrt 默认 dnsmasq conf-dir 为 /tmp/dnsmasq.d。
+dnsmasq_conf_dir = "/tmp/dnsmasq.d"
+
+# IPv6 双栈分流：镜像 ip6tables + ip -6 rule，让 IPv6 流量同样参与分流。
+# 注意：运营商/游戏 IP 库目前只有 IPv4，对应 v6 集合为空，可配合 dnsmasq 域名分流或自定义 IPv6 段。
+enable_ipv6 = false
+
