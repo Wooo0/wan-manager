@@ -140,26 +140,30 @@
                 </div>
 
                 <div class="routing-grid-2">
-                    <!-- 左：运营商 IP 段 -->
+                    <!-- 左：运营商 IP 段（含分流命中统计） -->
                     <div id="ispSegments" class="routing-card" style="display:none;">
-                        <div class="routing-card-title">运营商 IP 段（已加载，供分流匹配）</div>
+                        <div class="routing-card-title">运营商分流状态（IP 段 + 实时命中）</div>
                         <div class="isp-seg-grid">
                             <div class="isp-seg-item">
                                 <span class="isp-seg-name">电信</span>
                                 <span class="isp-seg-count" id="ispTelecomCount">0</span>
+                                <span class="isp-seg-hits" id="ispTelecomHits">命中 -</span>
                                 <span class="isp-seg-src" id="ispTelecomSrc"></span>
                             </div>
                             <div class="isp-seg-item">
                                 <span class="isp-seg-name">联通</span>
                                 <span class="isp-seg-count" id="ispUnicomCount">0</span>
+                                <span class="isp-seg-hits" id="ispUnicomHits">命中 -</span>
                                 <span class="isp-seg-src" id="ispUnicomSrc"></span>
                             </div>
                             <div class="isp-seg-item">
                                 <span class="isp-seg-name">移动</span>
                                 <span class="isp-seg-count" id="ispMobileCount">0</span>
+                                <span class="isp-seg-hits" id="ispMobileHits">命中 -</span>
                                 <span class="isp-seg-src" id="ispMobileSrc"></span>
                             </div>
                         </div>
+                        <div class="isp-seg-tip" id="ispHitsTip" style="display:none;">打一局游戏后看命中数是否增长，即可验证分流是否接管了对应运营商的流量</div>
                     </div>
 
                     <!-- 右：代理节点同步状态 -->

@@ -231,6 +231,24 @@
                 if (hitsBar) {
                     hitsBar.style.opacity = (data.enabled && data.active) ? '1' : '0.45';
                 }
+                // 运营商分流命中统计：ruleHits 里有 isp_telecom/isp_unicom/isp_mobile 三条 iptables 计数器
+                const ispHits = { telecom: ruleHits['isp_telecom'], unicom: ruleHits['isp_unicom'], mobile: ruleHits['isp_mobile'] };
+                let ispAnyHit = false;
+                [['telecom', 'ispTelecomHits'], ['unicom', 'ispUnicomHits'], ['mobile', 'ispMobileHits']].forEach(([op, elId]) => {
+                    const el = document.getElementById(elId);
+                    if (!el) return;
+                    const h = ispHits[op];
+                    if (!h || h.packets === 0) {
+                        el.textContent = '命中 0';
+                        el.classList.remove('hot');
+                        return;
+                    }
+                    ispAnyHit = true;
+                    el.textContent = `命中 ${h.packets.toLocaleString()} 包 · ${fmtBytesShort(h.bytes)}`;
+                    el.classList.add('hot');
+                });
+                const ispHitsTip = document.getElementById('ispHitsTip');
+                if (ispHitsTip) ispHitsTip.style.display = (data.isp_enabled && data.enabled && data.active) ? 'block' : 'none';
                 const fmtHits = function (r) {
                     const h = ruleHits[r.name];
                     if (!h) return '<span style="color: var(--text-muted);">-</span>';
