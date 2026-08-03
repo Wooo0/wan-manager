@@ -133,20 +133,52 @@ download_file() {
     show_progress="${4:-true}"  # 默认显示进度
     
     if command -v curl >/dev/null 2>&1; then
+        # 进度条与错误信息都输出到 stderr，必须 2>&1 让用户可见
         if [ "$show_progress" = "true" ]; then
-            curl -L --progress-bar --connect-timeout 5 --max-time "$timeout" -o "$output" "$url" 2>/dev/null
+            curl -L --progress-bar --connect-timeout 5 --max-time "$timeout" -o "$output" "$url" 2>&1
         else
-            curl -sSL --connect-timeout 5 --max-time "$timeout" -o "$output" "$url" 2>/dev/null
+            curl -sSL --connect-timeout 5 --max-time "$timeout" -o "$output" "$url" 2>&1
         fi
+        ret=$?
     elif command -v wget >/dev/null 2>&1; then
         if [ "$show_progress" = "true" ]; then
             wget --show-progress --timeout=5 -T "$timeout" -O "$output" "$url" 2>&1
         else
-            wget -q --timeout=5 -T "$timeout" -O "$output" "$url" 2>/dev/null
+            wget -q --timeout=5 -T "$timeout" -O "$output" "$url" 2>&1
         fi
+        ret=$?
     else
+        echo -e "  ${RED}✗ 未找到 curl 或 wget，无法下载${NC}"
         return 1
     fi
+    if [ "$ret" -ne 0 ]; then
+        echo -e "  ${RED}✗ 下载失败（curl 退出码: $ret）：$url${NC}"
+    fi
+    return "$ret"
+}
+
+# 下载 Release 资产（自动多镜像重试，适合国内网络）
+download_release_file() {
+    url="$1"
+    output="$2"
+    timeout="${3:-120}"  # release 二进制较大，默认 120 秒
+
+    echo -e "  ${CYAN}尝试直连 GitHub...${NC}"
+    if download_file "$url" "$output" "$timeout"; then
+        return 0
+    fi
+
+    # 直连失败，逐个尝试加速镜像（ghfast.top / ghproxy.net / ghproxy.com）
+    for mirror in "https://ghfast.top" "https://ghproxy.net" "https://ghproxy.com"; do
+        mirror_url="${mirror}/${url#https://}"
+        echo ""
+        echo -e "  ${YELLOW}直连失败，尝试镜像: ${mirror}${NC}"
+        if download_file "$mirror_url" "$output" "$timeout"; then
+            echo -e "  ${GREEN}✓ 镜像下载成功${NC}"
+            return 0
+        fi
+    done
+    return 1
 }
 
 # 下载文件（自动尝试镜像）
@@ -847,8 +879,25 @@ update_service() {
     echo -e "  下载地址: ${GRAY}$DOWNLOAD_URL${NC}"
     echo ""
 
-    if ! download_file "$DOWNLOAD_URL" "${TMP_DIR}/${TARBALL}"; then
-        echo -e "  ${RED}✗ 下载失败${NC}"
+    # 支持手动安装：wan-manager.sh update <本地tar.gz路径> 跳过下载
+    LOCAL_TARBALL="${2:-}"
+    if [ -n "$LOCAL_TARBALL" ] && [ -f "$LOCAL_TARBALL" ]; then
+        echo -e "  ${GREEN}✓ 使用本地文件: $LOCAL_TARBALL${NC}"
+        cp "$LOCAL_TARBALL" "${TMP_DIR}/${TARBALL}"
+    elif [ -n "$LOCAL_TARBALL" ] && [ ! -f "$LOCAL_TARBALL" ]; then
+        echo -e "  ${RED}✗ 指定的本地文件不存在: $LOCAL_TARBALL${NC}"
+        rm -rf "$TMP_DIR"
+        pause
+        return 1
+    elif ! download_release_file "$DOWNLOAD_URL" "${TMP_DIR}/${TARBALL}"; then
+        echo -e "  ${RED}✗ 下载失败，请检查网络或手动升级${NC}"
+        echo ""
+        echo -e "  ${WHITE}${BOLD}手动升级步骤:${NC}"
+        echo -e "  1. 电脑浏览器打开（可挂代理）:"
+        echo -e "     ${GRAY}$DOWNLOAD_URL${NC}"
+        echo -e "  2. 将 ${CYAN}${TARBALL}${NC} 上传到路由器（scp 或 U 盘）"
+        echo -e "  3. 执行: ${CYAN}wan-manager.sh update /path/to/${TARBALL}${NC}"
+        echo ""
         rm -rf "$TMP_DIR"
         pause
         return 1
@@ -892,14 +941,18 @@ update_service() {
     cp wan-manager "$BINARY"
 
     echo -e "  正在更新管理脚本..."
-    # 下载到临时文件，避免覆盖正在执行的自身脚本导致 shell 读取错位
-    # 使用镜像源 + 短超时，快速失败
+    # 脚本自更新：依次尝试多个镜像源 + 直连（任一成功即可）
     script_updated=false
-    if download_file "${GITHUB_MIRROR}/scripts/wan-manager.sh" "${INSTALL_DIR}/wan-manager.sh.new" 8; then
-        script_updated=true
-    elif download_file "${GITHUB_RAW}/scripts/wan-manager.sh" "${INSTALL_DIR}/wan-manager.sh.new" 8; then
-        script_updated=true
-    fi
+    for s_url in \
+        "${GITHUB_MIRROR}/scripts/wan-manager.sh" \
+        "https://ghproxy.net/https://raw.githubusercontent.com/${GITHUB_REPO}/main/scripts/wan-manager.sh" \
+        "${GITHUB_RAW}/scripts/wan-manager.sh"; do
+        if download_file "$s_url" "${INSTALL_DIR}/wan-manager.sh.new" 8; then
+            script_updated=true
+            break
+        fi
+        rm -f "${INSTALL_DIR}/wan-manager.sh.new" 2>/dev/null
+    done
     
     if [ "$script_updated" = true ]; then
         # 保持当前安装路径不变（避免新脚本重置为默认路径 /usr/bin）
@@ -1319,7 +1372,7 @@ if [ $# -gt 0 ]; then
         stop) stop_service ;;
         restart) restart_service ;;
         status) show_status_detail ;;
-        update|upgrade) update_service ;;
+        update|upgrade) update_service "$2" ;;
         log|logs) show_logs "${2:-50}" ;;
         config) edit_config ;;
         security) security_menu ;;

@@ -83,12 +83,35 @@ download_file() {
     url="$1"
     output="$2"
     if command -v curl >/dev/null 2>&1; then
-        curl -sSL -o "$output" "$url"
+        curl -sSL --connect-timeout 5 --max-time 120 -o "$output" "$url" 2>&1
     elif command -v wget >/dev/null 2>&1; then
-        wget -q -O "$output" "$url"
+        wget -q --timeout=5 -T 120 -O "$output" "$url" 2>&1
     else
         return 1
     fi
+    return $?
+}
+
+# 下载 Release 资产（自动多镜像重试，适合国内网络）
+download_release_file() {
+    url="$1"
+    output="$2"
+    timeout="${3:-120}"
+
+    if download_file "$url" "$output"; then
+        return 0
+    fi
+
+    # 直连失败，逐个尝试加速镜像
+    for mirror in "https://ghfast.top" "https://ghproxy.net" "https://ghproxy.com"; do
+        mirror_url="${mirror}/${url#https://}"
+        echo -e "  ${YELLOW}直连失败，尝试镜像: ${mirror}${NC}"
+        if download_file "$mirror_url" "$output"; then
+            echo -e "  ${GREEN}✓ 镜像下载成功${NC}"
+            return 0
+        fi
+    done
+    return 1
 }
 
 get_router_ip() {
@@ -242,8 +265,14 @@ echo -e "  下载地址:"
 echo -e "  ${WHITE}$DOWNLOAD_URL${NC}"
 echo ""
 
-if ! download_file "$DOWNLOAD_URL" "$TARBALL"; then
-    echo -e "  ${RED}✗ 下载失败${NC}"
+if ! download_release_file "$DOWNLOAD_URL" "$TARBALL"; then
+    echo -e "  ${RED}✗ 下载失败，请检查网络或手动安装${NC}"
+    echo ""
+    echo -e "  ${WHITE}${BOLD}手动安装步骤:${NC}"
+    echo -e "  1. 电脑浏览器打开（可挂代理）:"
+    echo -e "     ${GRAY}$DOWNLOAD_URL${NC}"
+    echo -e "  2. 将 ${CYAN}${TARBALL}${NC} 上传到路由器（scp 或 U 盘）"
+    echo -e "  3. 解压并执行: ${CYAN}tar -xzf ${TARBALL} && ./wan-manager -version${NC}"
     cd /
     rm -rf "$TMP_DIR"
     exit 1
