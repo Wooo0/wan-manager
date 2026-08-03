@@ -58,6 +58,7 @@ type Manager struct {
 	appSets      map[string]string        // app名称 -> ipset名称（动态维护）
 	ispWAN       map[string]string        // 运营商(telecom/unicom/mobile) -> WAN 名称
 	ispDataSource map[string]ispdata.Source
+	ispLoaded    map[string][]string      // 启动时加载的运营商 IP 段（Reload 时自动重新合并，防止保存/热重载清空）
 	gameRulesDir string
 	ispMappingRefresher func() map[string]string // 启动/重载时刷新 ISP 映射的回调
 
@@ -73,6 +74,42 @@ type Manager struct {
 	healthMu     sync.Mutex      // 保护 wanHealth
 	healthStop   chan struct{}   // 停止健康探测的信号
 	healthStopMu sync.Mutex      // 保护 healthStop 启停
+}
+
+// SetISPData 注入启动时加载的运营商 IP 段（远程优先、本地快照回退的结果）。
+// Manager 持有后，Reload 时会自动把这些段合并回配置，避免保存/热重载后段数据丢失（显示为 0）。
+func (m *Manager) SetISPData(loaded map[string][]string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ispLoaded = loaded
+}
+
+// mergeISPLoaded 将注入的 ISP 段合并进配置（保留用户在配置里内联的自定义段，去重）。
+// 必须在持有 m.mu 写锁时调用（Reload 内已持锁）。
+func (m *Manager) mergeISPLoaded(cfg *RoutingConfig) {
+	if len(m.ispLoaded) == 0 {
+		return
+	}
+	mergeIPSSegments(&cfg.ISP.Telecom, m.ispLoaded[opTelecom])
+	mergeIPSSegments(&cfg.ISP.Unicom, m.ispLoaded[opUnicom])
+	mergeIPSSegments(&cfg.ISP.Mobile, m.ispLoaded[opMobile])
+}
+
+// mergeIPSSegments 把 src 合并进 dst（去重，保留已有）。
+func mergeIPSSegments(dst *[]string, src []string) {
+	if len(src) == 0 {
+		return
+	}
+	seen := make(map[string]struct{}, len(*dst))
+	for _, s := range *dst {
+		seen[s] = struct{}{}
+	}
+	for _, s := range src {
+		if _, ok := seen[s]; !ok {
+			*dst = append(*dst, s)
+			seen[s] = struct{}{}
+		}
+	}
 }
 
 // NewManager 创建策略路由管理器
@@ -291,7 +328,10 @@ func (m *Manager) Reload(config *RoutingConfig) error {
 		m.active = false
 	}
 
-	// 更新配置
+	// 更新配置：先把启动时加载的 ISP 段合并回来
+	// （SaveRoutingConfig 写文件时会清空段数据，热重载/API 保存路径读回的文件配置段为空，
+	//  必须在此补回，否则运营商分流 ipset 为空、前端段数显示 0）
+	m.mergeISPLoaded(config)
 	m.config = config
 
 	// 重新启动

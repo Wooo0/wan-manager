@@ -125,6 +125,8 @@ func main() {
 	routingManager := routing.NewManager(routingCfg, wanNames)
 	// 记录各运营商 IP 段的来源（远程/本地快照），供 Web 面板展示
 	routingManager.SetISPDataSource(ispRes.Sources)
+	// 注入加载好的 ISP 段数据：Reload（热重载/API 保存）时自动重新合并，防止段数据丢失显示为 0
+	routingManager.SetISPData(ispRes.Data)
 
 	// 解析游戏 .rules 目录：配置留空则用默认 rules/game（相对二进制），
 	// 解析为绝对路径后交给管理器，避免相对工作目录的歧义。

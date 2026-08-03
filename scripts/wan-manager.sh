@@ -940,6 +940,19 @@ update_service() {
     chmod +x wan-manager
     cp wan-manager "$BINARY"
 
+    # 同步数据目录（运营商 IP 快照 + 游戏规则库）：仅当新版本包携带时才覆盖，
+    # 避免升级后本地快照丢失导致运营商段显示 0（远程加载失败时无回退）。
+    if [ -d "data/isp" ]; then
+        mkdir -p "${INSTALL_DIR}/data/isp"
+        cp -r data/isp/*.txt "${INSTALL_DIR}/data/isp/" 2>/dev/null
+        echo -e "  ${GREEN}✓${NC} 运营商 IP 快照已更新"
+    fi
+    if [ -d "rules/game" ]; then
+        mkdir -p "${INSTALL_DIR}/rules/game"
+        cp -r rules/game/*.rules "${INSTALL_DIR}/rules/game/" 2>/dev/null
+        echo -e "  ${GREEN}✓${NC} 游戏规则库已更新"
+    fi
+
     echo -e "  正在更新管理脚本..."
     # 脚本自更新：依次尝试多个镜像源 + 直连（任一成功即可）
     script_updated=false
