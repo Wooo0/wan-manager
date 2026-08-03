@@ -201,13 +201,36 @@
                 }
                 
                 const customRulesDiv = document.getElementById('customRules');
-                // 规则命中统计（iptables 计数器）
+                // 规则命中统计（iptables 计数器）—— 同时汇总到顶部命中条
                 let ruleHits = {};
                 try {
                     const hr = await fetch('/api/v1/routing/hits');
                     const hd = await hr.json();
                     (hd.hits || []).forEach(h => { ruleHits[h.name] = h; });
                 } catch (e) {}
+                let totalPackets = 0, totalBytes = 0, activeRules = 0;
+                Object.values(ruleHits).forEach(h => {
+                    totalPackets += h.packets;
+                    totalBytes += h.bytes;
+                    if (h.packets > 0) activeRules++;
+                });
+                const fmtBytesShort = function (b) {
+                    if (b < 1024) return b + ' B';
+                    if (b < 1024 * 1024) return (b / 1024).toFixed(1) + ' KB';
+                    if (b < 1024 * 1024 * 1024) return (b / 1024 / 1024).toFixed(1) + ' MB';
+                    return (b / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+                };
+                const elPackets = document.getElementById('hitsTotalPackets');
+                const elBytes = document.getElementById('hitsTotalBytes');
+                const elActive = document.getElementById('hitsActiveRules');
+                if (elPackets) elPackets.textContent = totalPackets.toLocaleString();
+                if (elBytes) elBytes.textContent = fmtBytesShort(totalBytes);
+                if (elActive) elActive.textContent = activeRules;
+                // 路由未启用时，命中条灰显
+                const hitsBar = document.getElementById('routingHitsBar');
+                if (hitsBar) {
+                    hitsBar.style.opacity = (data.enabled && data.active) ? '1' : '0.45';
+                }
                 const fmtHits = function (r) {
                     const h = ruleHits[r.name];
                     if (!h) return '<span style="color: var(--text-muted);">-</span>';

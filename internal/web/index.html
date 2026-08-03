@@ -83,65 +83,91 @@
                     </div>
                     <div id="routingToggle" class="routing-toggle" onclick="toggleRouting()"></div>
                 </div>
-                
-                <div class="routing-sub">
-                    <div class="routing-sub-main">
-                        <div>
-                            <div class="routing-sub-title">运营商分流</div>
-                            <div class="routing-sub-desc" id="ispRoutingLabel">按目的 IP 所属运营商自动选路（需先开启策略路由）</div>
-                        </div>
-                        <div id="ispToggle" class="routing-toggle sub disabled" onclick="toggleISP()"></div>
+
+                <!-- 命中统计汇总（与路由开关联动） -->
+                <div class="routing-hits-bar" id="routingHitsBar" title="iptables -L WAN_MANAGER -v 的包/字节计数汇总">
+                    <div class="hits-item">
+                        <span class="hits-label">总命中</span>
+                        <span class="hits-value" id="hitsTotalPackets">0</span>
+                        <span class="hits-unit">包</span>
                     </div>
-                    <div class="routing-sub-extra">
-                        <label class="routing-sub-label">未匹配到运营商时</label>
-                        <select id="ispUnmatched" class="form-select" disabled onchange="changeISPUnmatched()">
-                            <option value="">随机（不设置）</option>
-                        </select>
+                    <div class="hits-item">
+                        <span class="hits-label">总流量</span>
+                        <span class="hits-value" id="hitsTotalBytes">0 B</span>
+                    </div>
+                    <div class="hits-item">
+                        <span class="hits-label">活跃规则</span>
+                        <span class="hits-value" id="hitsActiveRules">0</span>
+                        <span class="hits-unit">条</span>
                     </div>
                 </div>
 
-                <div id="ispSegments" class="isp-segments" style="display:none;">
-                    <div class="isp-seg-title">运营商 IP 段（已加载，供分流匹配）</div>
-                    <div class="isp-seg-grid">
-                        <div class="isp-seg-item">
-                            <span class="isp-seg-name">电信</span>
-                            <span class="isp-seg-count" id="ispTelecomCount">0</span>
-                            <span class="isp-seg-src" id="ispTelecomSrc"></span>
+                <div class="routing-grid-2">
+                    <!-- 左：运营商分流 -->
+                    <div class="routing-sub">
+                        <div class="routing-sub-main">
+                            <div>
+                                <div class="routing-sub-title">运营商分流</div>
+                                <div class="routing-sub-desc" id="ispRoutingLabel">按目的 IP 所属运营商自动选路</div>
+                            </div>
+                            <div id="ispToggle" class="routing-toggle sub disabled" onclick="toggleISP()"></div>
                         </div>
-                        <div class="isp-seg-item">
-                            <span class="isp-seg-name">联通</span>
-                            <span class="isp-seg-count" id="ispUnicomCount">0</span>
-                            <span class="isp-seg-src" id="ispUnicomSrc"></span>
+                        <div class="routing-sub-extra">
+                            <label class="routing-sub-label">未匹配时</label>
+                            <select id="ispUnmatched" class="form-select" disabled onchange="changeISPUnmatched()">
+                                <option value="">随机（不设置）</option>
+                            </select>
                         </div>
-                        <div class="isp-seg-item">
-                            <span class="isp-seg-name">移动</span>
-                            <span class="isp-seg-count" id="ispMobileCount">0</span>
-                            <span class="isp-seg-src" id="ispMobileSrc"></span>
+                    </div>
+
+                    <!-- 右：代理节点选路 -->
+                    <div class="routing-sub" id="proxySection" style="display:none;">
+                        <div class="routing-sub-main">
+                            <div>
+                                <div class="routing-sub-title">代理节点选路（ShellClash）</div>
+                                <div class="routing-sub-desc" id="proxyRoutingLabel">解析 ShellClash 节点 IP，固定走指定 WAN（第一优先级）</div>
+                            </div>
+                            <div id="proxyToggle" class="routing-toggle sub disabled" onclick="toggleProxy()"></div>
+                        </div>
+                        <div class="routing-sub-extra">
+                            <label class="routing-sub-label">节点走</label>
+                            <select id="proxyWAN" class="form-select" disabled onchange="changeProxyWAN()">
+                                <option value="">未配置 WAN</option>
+                            </select>
+                            <button class="btn btn-sm" id="proxySyncBtn" onclick="syncProxyNodes()" disabled>立即同步</button>
                         </div>
                     </div>
                 </div>
 
-                <div class="routing-sub" id="proxySection" style="display:none;">
-                    <div class="routing-sub-main">
-                        <div>
-                            <div class="routing-sub-title">代理节点选路（ShellClash）</div>
-                            <div class="routing-sub-desc" id="proxyRoutingLabel">解析 ShellClash 节点 IP，固定走指定 WAN（第一优先级，需先开启策略路由）</div>
+                <div class="routing-grid-2">
+                    <!-- 左：运营商 IP 段 -->
+                    <div id="ispSegments" class="routing-card" style="display:none;">
+                        <div class="routing-card-title">运营商 IP 段（已加载，供分流匹配）</div>
+                        <div class="isp-seg-grid">
+                            <div class="isp-seg-item">
+                                <span class="isp-seg-name">电信</span>
+                                <span class="isp-seg-count" id="ispTelecomCount">0</span>
+                                <span class="isp-seg-src" id="ispTelecomSrc"></span>
+                            </div>
+                            <div class="isp-seg-item">
+                                <span class="isp-seg-name">联通</span>
+                                <span class="isp-seg-count" id="ispUnicomCount">0</span>
+                                <span class="isp-seg-src" id="ispUnicomSrc"></span>
+                            </div>
+                            <div class="isp-seg-item">
+                                <span class="isp-seg-name">移动</span>
+                                <span class="isp-seg-count" id="ispMobileCount">0</span>
+                                <span class="isp-seg-src" id="ispMobileSrc"></span>
+                            </div>
                         </div>
-                        <div id="proxyToggle" class="routing-toggle sub disabled" onclick="toggleProxy()"></div>
                     </div>
-                    <div class="routing-sub-extra">
-                        <label class="routing-sub-label">节点流量走</label>
-                        <select id="proxyWAN" class="form-select" disabled onchange="changeProxyWAN()">
-                            <option value="">未配置 WAN</option>
-                        </select>
-                        <button class="btn btn-sm" id="proxySyncBtn" onclick="syncProxyNodes()" disabled>立即同步</button>
-                    </div>
-                </div>
 
-                <div id="proxyStatus" class="isp-segments" style="display:none;">
-                    <div class="isp-seg-title">代理节点同步状态</div>
-                    <div class="proxy-status-line" id="proxyStatusLine"></div>
-                    <div class="proxy-nodes" id="proxyNodesList"></div>
+                    <!-- 右：代理节点同步状态 -->
+                    <div id="proxyStatus" class="routing-card" style="display:none;">
+                        <div class="routing-card-title">代理节点同步状态</div>
+                        <div class="proxy-status-line" id="proxyStatusLine"></div>
+                        <div class="proxy-nodes" id="proxyNodesList"></div>
+                    </div>
                 </div>
 
                 <div class="sub-tabs">
