@@ -53,6 +53,7 @@ type Manager struct {
 	mu           sync.RWMutex
 	config       *RoutingConfig
 	wanTable     map[string]int // WAN 名称 -> 路由表编号
+	wanInterface map[string]string // WAN 名称 -> 实际网络设备名（如 pppoe-wan），用于查网关/探活
 	active       bool
 	noSysTools   bool              // 开发环境无 ipset/iptables 时跳过系统操作
 	detector     dpi.Detector
@@ -130,11 +131,12 @@ func (m *Manager) WANList() []string {
 // NewManager 创建策略路由管理器
 func NewManager(config *RoutingConfig, wanInterfaces []string) *Manager {
 	m := &Manager{
-		config:    config,
-		wanTable:  make(map[string]int),
-		appSets:   make(map[string]string),
-		ispWAN:    make(map[string]string),
-		wanHealth: make(map[string]bool),
+		config:       config,
+		wanTable:     make(map[string]int),
+		wanInterface: make(map[string]string),
+		appSets:      make(map[string]string),
+		ispWAN:       make(map[string]string),
+		wanHealth:    make(map[string]bool),
 	}
 
 	// 检查 ipset 是否可用（Windows/开发环境跳过系统操作）
@@ -145,9 +147,22 @@ func NewManager(config *RoutingConfig, wanInterfaces []string) *Manager {
 
 	for i, wan := range wanInterfaces {
 		m.wanTable[wan] = 100 + i
+		m.wanInterface[wan] = wan
 	}
 
 	return m
+}
+
+// SetWANInterfaces 注入 WAN 名 -> 实际设备名映射（如 wan -> pppoe-wan）。
+// 配置里 name 用于逻辑标识（路由表/规则），interface 是系统真实设备名，
+// 查网关（ip route show dev <iface>）与健康探测必须用设备名，否则查不到网关、
+// 路由表填不进去，fwmark 选路命中后走空表丢包。
+func (m *Manager) SetWANInterfaces(ifaces map[string]string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for wan, iface := range ifaces {
+		m.wanInterface[wan] = iface
+	}
 }
 
 // SetDPIDetector 设置 DPI 检测器
@@ -870,12 +885,19 @@ func (m *Manager) setupIPRules() error {
 	return nil
 }
 
-// getWANGateway 获取 WAN 口的网关
+// getWANGateway 获取 WAN 口的默认网关。
+// 必须用实际设备名（wanInterface 映射，如 pppoe-wan）查询——
+// 配置的 name 只是逻辑标识，直接用 name 查 ip route 会因设备不存在而拿不到网关，
+// 导致路由表填不进去、fwmark 选路命中后走空表丢包。
 func (m *Manager) getWANGateway(wan string) string {
+	iface := m.wanInterface[wan]
+	if iface == "" {
+		iface = wan
+	}
 	// 从 ip route 获取默认网关
 	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "ip", "route", "show", "dev", wan).Output()
+	out, err := exec.CommandContext(ctx, "ip", "route", "show", "dev", iface).Output()
 	if err != nil {
 		return ""
 	}

@@ -162,9 +162,13 @@ func (m *Manager) setupIPRulesV6() error {
 
 // getWANGateway6 获取 WAN 口的 IPv6 默认网关。
 func (m *Manager) getWANGateway6(wan string) string {
+	iface := m.wanInterface[wan]
+	if iface == "" {
+		iface = wan
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "ip", "-6", "route", "show", "dev", wan).Output()
+	out, err := exec.CommandContext(ctx, "ip", "-6", "route", "show", "dev", iface).Output()
 	if err != nil {
 		return ""
 	}

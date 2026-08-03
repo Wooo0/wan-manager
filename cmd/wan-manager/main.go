@@ -118,11 +118,15 @@ func main() {
 	clientCollector.Start()
 
 	// 初始化策略路由管理器
-	wanNames := make([]string, len(cfg.WAN))
-	for i, w := range cfg.WAN {
-		wanNames[i] = w.Name
+	wanNames := make([]string, 0, len(cfg.WAN))
+	wanIfaces := make(map[string]string, len(cfg.WAN))
+	for _, w := range cfg.WAN {
+		wanNames = append(wanNames, w.Name)
+		wanIfaces[w.Name] = w.Interface
 	}
 	routingManager := routing.NewManager(routingCfg, wanNames)
+	// 注入 WAN 名 -> 实际设备名（查网关/探活必须用设备名，如 pppoe-wan）
+	routingManager.SetWANInterfaces(wanIfaces)
 	// 记录各运营商 IP 段的来源（远程/本地快照），供 Web 面板展示
 	routingManager.SetISPDataSource(ispRes.Sources)
 	// 注入加载好的 ISP 段数据：Reload（热重载/API 保存）时自动重新合并，防止段数据丢失显示为 0
