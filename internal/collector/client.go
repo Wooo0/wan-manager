@@ -477,8 +477,8 @@ func (c *ClientCollector) getMockClients() []ClientInfo {
 		{MAC: "aa:bb:cc:dd:ee:08", IP: "192.168.1.88", Name: "AC-1", SSID: "HomeWiFi", Band: "2.4G", Channel: 6, Signal: -64, ConnType: "wifi", Online: true, Interface: "wl1", Node: "Mesh-2"},
 		{MAC: "aa:bb:cc:dd:ee:09", IP: "192.168.1.102", Name: "Camera-1", SSID: "HomeWiFi", Band: "2.4G", Channel: 1, Signal: -59, ConnType: "wifi", Online: true, Interface: "wl1", Node: "Mesh-2"},
 		{MAC: "aa:bb:cc:dd:ee:0a", IP: "192.168.1.115", Name: "RobotVacuum-1", SSID: "HomeWiFi", Band: "2.4G", Channel: 1, Signal: -61, ConnType: "wifi", Online: true, Interface: "wl1", Node: "Mesh-2"},
-		{MAC: "aa:bb:cc:dd:ee:01", IP: "192.168.1.10", Name: "MyNAS", ConnType: "wired", Online: true, Node: "主路由"},
-		{MAC: "aa:bb:cc:dd:ee:02", IP: "192.168.1.20", Name: "Desktop-PC", ConnType: "wired", Online: true, Node: "交换机"},
+		{MAC: "aa:bb:cc:dd:ee:01", IP: "192.168.1.10", Name: "NAS-1", ConnType: "wired", Online: true, Node: "主路由"},
+		{MAC: "aa:bb:cc:dd:ee:02", IP: "192.168.1.20", Name: "Desktop-1", ConnType: "wired", Online: true, Node: "交换机"},
 	}
 }
 
