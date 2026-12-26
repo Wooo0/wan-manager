@@ -15,8 +15,10 @@ import (
 
 // OpenVPN 分流通道路由相关常量。
 const (
-	vpnFWMark     = 0x300 // VPN 流量 fwmark（避开 WAN 路由表号 100/101，且 VPN 优先于 WAN_MANAGER）
-	vpnFWMarkMask = "0x300/0x300"
+	// VPN 流量 fwmark：使用 mwan3 掩码（0x3f00）之外的位，避免与 mwan3 的 wan（0x100）/wan_2（0x300）
+	// 以及 ShellClash 等标记冲突；否则回程包或普通 WAN2 流量会被 mwan3 打标后误命中 VPN 路由表。
+	vpnFWMark     = 0x4000
+	vpnFWMarkMask = "0x4000/0x4000"
 	vpnTableWait  = 2 * time.Second
 )
 
@@ -337,7 +339,7 @@ func (m *Manager) cleanupVPNLocked() {
 	m.vpnLan = ""
 }
 
-// removeVPNDevRulesLocked 删除绑定到当前 tun 设备的 NAT/转发规则。
+// removeVPNDevRulesLocked 删除绑定到当前 tun 设备的 NAT/转发与回程放行规则。
 func (m *Manager) removeVPNDevRulesLocked() {
 	dev := m.vpnAppliedDev
 	if dev == "" {
@@ -346,6 +348,7 @@ func (m *Manager) removeVPNDevRulesLocked() {
 	m.runCmd("iptables", "-t", "nat", "-D", "POSTROUTING", "-o", dev, "-j", "MASQUERADE")
 	m.runCmd("iptables", "-D", "FORWARD", "-i", m.vpnLan, "-o", dev, "-j", "ACCEPT")
 	m.runCmd("iptables", "-D", "FORWARD", "-i", dev, "-o", m.vpnLan, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT")
+	m.runCmd("iptables", "-t", "mangle", "-D", vpnChain, "-i", dev, "-j", "ACCEPT")
 	m.vpnAppliedDev = ""
 }
 
@@ -387,6 +390,9 @@ func (m *Manager) reconcileVPNLockedWithState(connected bool, dev string) {
 			m.runCmd("iptables", "-t", "nat", "-A", "POSTROUTING", "-o", wantDev, "-j", "MASQUERADE")
 			m.runCmd("iptables", "-I", "FORWARD", "-i", m.vpnLan, "-o", wantDev, "-j", "ACCEPT")
 			m.runCmd("iptables", "-I", "FORWARD", "-i", wantDev, "-o", m.vpnLan, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT")
+			// 回程放行：tun 回程流量在 mangle 表链首直接 ACCEPT，跳过后续 mwan3/ShellClash 打标，
+			// 否则回程包会被重新打上 WAN mark 并路由错出口（或再次落回 VPN 表）。
+			m.runCmd("iptables", "-t", "mangle", "-I", vpnChain, "1", "-i", wantDev, "-j", "ACCEPT")
 			m.vpnAppliedDev = wantDev
 			log.Printf("OpenVPN 已连接：默认路由 -> dev %s（表 %s），已添加 NAT/转发规则", wantDev, table)
 		} else if m.vpnTable != 0 {

@@ -73,11 +73,11 @@ func TestOpenVPNRulesAppliedWhenRoutingDisabled(t *testing.T) {
 		"ipset add vpn_dst 198.51.100.0/24 -exist",
 		"iptables -t mangle -N WAN_MANAGER_VPN",
 		"iptables -t mangle -I PREROUTING 1 -j WAN_MANAGER_VPN",
-		"--match-set vpn_src_mac src -j MARK --set-mark 768",
-		"--match-set vpn_src_ip src -j MARK --set-mark 768",
-		"--match-set vpn_dst dst -j MARK --set-mark 768",
-		"iptables -t mangle -A WAN_MANAGER_VPN -m mark --mark 0x300/0x300 -j ACCEPT",
-		"ip rule add fwmark 768 table 102",
+		"--match-set vpn_src_mac src -j MARK --set-mark 16384",
+		"--match-set vpn_src_ip src -j MARK --set-mark 16384",
+		"--match-set vpn_dst dst -j MARK --set-mark 16384",
+		"iptables -t mangle -A WAN_MANAGER_VPN -m mark --mark 0x4000/0x4000 -j ACCEPT",
+		"ip rule add fwmark 16384 table 102",
 		"ip route replace unreachable default table 102",
 	} {
 		if !strings.Contains(cmds, want) {
@@ -101,7 +101,7 @@ func TestOpenVPNGlobalModeAndBlockIPv6(t *testing.T) {
 	connectedBefore := joinedCmds(m)
 	m.mu.Unlock()
 
-	if !strings.Contains(connectedBefore, "iptables -t mangle -A WAN_MANAGER_VPN -i br-lan -j MARK --set-mark 768") {
+	if !strings.Contains(connectedBefore, "iptables -t mangle -A WAN_MANAGER_VPN -i br-lan -j MARK --set-mark 16384") {
 		t.Errorf("全局模式缺少整口 MARK 规则:\n%s", connectedBefore)
 	}
 	if strings.Contains(connectedBefore, "--match-set vpn_src_mac") {
@@ -119,6 +119,7 @@ func TestOpenVPNGlobalModeAndBlockIPv6(t *testing.T) {
 		"iptables -t nat -A POSTROUTING -o tun0 -j MASQUERADE",
 		"iptables -I FORWARD -i br-lan -o tun0 -j ACCEPT",
 		"iptables -I FORWARD -i tun0 -o br-lan -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+		"iptables -t mangle -I WAN_MANAGER_VPN 1 -i tun0 -j ACCEPT",
 		"ip6tables -I FORWARD -i br-lan -j DROP",
 	} {
 		if !strings.Contains(cmds, want) {
@@ -145,6 +146,7 @@ func TestOpenVPNGlobalModeAndBlockIPv6(t *testing.T) {
 	for _, want := range []string{
 		"iptables -t nat -D POSTROUTING -o tun0 -j MASQUERADE",
 		"iptables -D FORWARD -i br-lan -o tun0 -j ACCEPT",
+		"iptables -t mangle -D WAN_MANAGER_VPN -i tun0 -j ACCEPT",
 		"ip route replace unreachable default table 102",
 		"ip6tables -D FORWARD -i br-lan -j DROP",
 	} {
@@ -173,7 +175,7 @@ func TestOpenVPNStopCleansRules(t *testing.T) {
 		"ipset destroy vpn_src_mac",
 		"ipset destroy vpn_src_ip",
 		"ipset destroy vpn_dst",
-		"ip rule del fwmark 768 table 102",
+		"ip rule del fwmark 16384 table 102",
 		"ip route flush table 102",
 	} {
 		if !strings.Contains(cmds, want) {
@@ -231,7 +233,7 @@ func TestOpenVPNDomainOnlyRuleMarksDstSet(t *testing.T) {
 	m.applyVPNLocked()
 	cmds := joinedCmds(m)
 	m.mu.Unlock()
-	want := "--match-set vpn_dst dst -j MARK --set-mark 768"
+	want := "--match-set vpn_dst dst -j MARK --set-mark 16384"
 	if !strings.Contains(cmds, want) {
 		t.Errorf("纯域名规则缺少目标集合 MARK 规则 %q\n实际命令:\n%s", want, cmds)
 	}
