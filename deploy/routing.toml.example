@@ -74,3 +74,51 @@ dnsmasq_conf_dir = "/tmp/dnsmasq.d"
 # 注意：运营商/游戏 IP 库目前只有 IPv4，对应 v6 集合为空，可配合 dnsmasq 域名分流或自定义 IPv6 段。
 enable_ipv6 = false
 
+# 自定义静态路由（独立于策略路由总开关，始终下发到系统主路由表）。
+# 程序执行：ip [-6] route replace <target> [via <via>] [dev <dev>] [metric <metric>]
+# 网关（via）与出接口（dev）至少填写一个；删除/禁用后会执行 ip route del 清理。
+[[static_routes]]
+name = "内网2走WAN2"
+target = "192.168.2.0/24"
+via = "192.168.1.1"
+dev = "pppoe-wan_2"
+metric = 0
+enabled = false
+
+
+# ================= OpenVPN 客户端（可选插件，独立于策略路由总开关） =================
+# 默认不内嵌 OpenVPN 二进制：启用前请在面板「OpenVPN」页点击「安装插件」，程序会优先从
+# OpenWrt 官方软件源（含国内镜像）下载 openvpn-openssl 与 liblzo2 的 .ipk 并做 sha256 校验，
+# 解包安装到 <可执行文件目录>/openvpn/bin/openvpn 与 <可执行文件目录>/openvpn/lib/liblzo2.so.2
+# （路由器上即 USB 安装目录内；需要系统已有 libopenssl1.1）；软件源不可用时自动回退到
+# GitHub Release 的静态编译版 openvpn-linux-arm64-musl.tar.gz。
+# .ovpn 与账号密码仅保存到 <可执行文件目录>/openvpn/（0600），接口不会回显私钥。
+# 分流通过独立路由表（默认 102）与 fwmark 0x300 实现，优先于 WAN_MANAGER 规则；
+# 未连接时标记流量走 unreachable，避免回落到主表泄漏。
+[openvpn]
+enabled = false
+# split：按规则分流；global：所有 LAN 转发流量走 VPN
+mode = "split"
+# 承载 OpenVPN 连接的底层物理 WAN 名（留空自动选第一个可用 WAN）
+bind_wan = ""
+# LAN 接口（仅匹配该接口进入的转发流量，OpenWrt 通常为 br-lan）
+lan_interface = "br-lan"
+# 是否在连接期间丢弃转发的 IPv6（防止公网 IPv6 绕过 VPN 泄漏）
+block_ipv6 = false
+# 独立路由表编号（避开 WAN 的 100/101 与 ShellClash 的 200/201/2022）
+table = 102
+# 插件数据目录/二进制路径/自定义下载地址（默认 <exeDir>/openvpn、<data_dir>/bin/openvpn、优先 OpenWrt 软件源 .ipk 回退 GitHub Release）
+# data_dir = "/mnt/usb-11e10c9b/mntusb/wan-manager/openvpn"
+# binary_path = ""
+# download_url = ""
+
+# VPN 分流规则（split 模式）：一条规则内 devices/src_ips/dst_ips/domains 为「或」关系。
+# 域名规则由 dnsmasq 灌入 vpn_dst 集合（依赖上方 dnsmasq_conf_dir，需放在本文件顶层才生效）；
+# 其余未命中的流量继续按 WAN 策略路由走。
+[[openvpn.rules]]
+name = "PS5 走 VPN"
+enabled = false
+devices = ["00:11:22:33:44:55"]
+src_ips = ["192.168.1.100/32"]
+dst_ips = ["198.51.100.0/24"]
+domains = ["example.com"]

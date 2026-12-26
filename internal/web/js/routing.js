@@ -830,3 +830,241 @@
             }
         }
 
+        // ---- 静态路由：系统静态路由展示 + 自定义静态路由管理 ----
+
+        let _customStaticRoutes = [];
+
+        async function loadStaticRoutes() {
+            try {
+                const res = await fetch('/api/v1/static-routes');
+                const data = await res.json();
+                if (!res.ok) {
+                    showToast(data.message || '加载静态路由失败', 'error');
+                    return;
+                }
+                _customStaticRoutes = data.custom || [];
+
+                // 出接口候选：WAN 设备名 + 系统路由里的出接口
+                const devs = new Set();
+                (data.wan_interfaces || []).forEach(d => { if (d) devs.add(d); });
+                (data.system || []).forEach(r => { if (r.dev) devs.add(r.dev); });
+                _customStaticRoutes.forEach(r => { if (r.dev) devs.add(r.dev); });
+                const dl = document.getElementById('staticRouteDevList');
+                if (dl) {
+                    dl.innerHTML = Array.from(devs).map(d => `<option value="${escapeHtml(d)}"></option>`).join('');
+                }
+
+                const sourceLabel = function (s) {
+                    if (s === 'network') return 'OpenWrt 配置';
+                    if (s === 'network6') return 'OpenWrt 配置(v6)';
+                    if (s === 'kernel') return '内核路由表';
+                    return s || '-';
+                };
+                const sysDiv = document.getElementById('systemStaticRoutes');
+                const system = data.system || [];
+                if (system.length === 0) {
+                    sysDiv.innerHTML = '<div class="empty-state">未检测到系统静态路由</div>';
+                } else {
+                    sysDiv.innerHTML = `
+                        <table class="rule-table">
+                            <thead>
+                                <tr>
+                                    <th>名称</th>
+                                    <th>目标网段</th>
+                                    <th>网关</th>
+                                    <th>出接口</th>
+                                    <th>跃点</th>
+                                    <th>来源</th>
+                                    <th>状态</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                ${system.map(r => `
+                                    <tr>
+                                        <td>${escapeHtml(r.name || r.target || '-')}</td>
+                                        <td style="font-family: monospace; font-size: 12px;">${escapeHtml(r.target || '-')}</td>
+                                        <td style="font-family: monospace; font-size: 12px;">${escapeHtml(r.via || '-')}</td>
+                                        <td style="font-family: monospace; font-size: 12px;">${escapeHtml(r.dev || '-')}</td>
+                                        <td>${r.metric || '-'}</td>
+                                        <td>${escapeHtml(sourceLabel(r.source))}</td>
+                                        <td>${r.enabled ? '已启用' : '已禁用'}</td>
+                                    </tr>
+                                `).join('')}
+                            </tbody>
+                        </table>
+                    `;
+                }
+
+                const cusDiv = document.getElementById('customStaticRoutes');
+                const custom = _customStaticRoutes;
+                if (custom.length === 0) {
+                    cusDiv.innerHTML = '<div class="empty-state">暂无自定义静态路由，点击右上角「添加静态路由」创建</div>';
+                } else {
+                    cusDiv.innerHTML = `
+                        <table class="rule-table">
+                            <thead>
+                                <tr>
+                                    <th>名称</th>
+                                    <th>目标网段</th>
+                                    <th>网关</th>
+                                    <th>出接口</th>
+                                    <th>跃点</th>
+                                    <th>状态</th>
+                                    <th>操作</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                ${custom.map((r, i) => {
+                                    let status;
+                                    if (!r.enabled) {
+                                        status = '<span style="color: var(--text-muted);">已禁用</span>';
+                                    } else if (r.applied) {
+                                        status = '<span style="color: #66bb6a;">已启用 · 已生效</span>';
+                                    } else {
+                                        status = '<span style="color: #ef5350;">已启用 · 未生效</span>';
+                                    }
+                                    return `
+                                    <tr>
+                                        <td>${escapeHtml(r.name || '-')}</td>
+                                        <td style="font-family: monospace; font-size: 12px;">${escapeHtml(r.target || '-')}</td>
+                                        <td style="font-family: monospace; font-size: 12px;">${escapeHtml(r.via || '-')}</td>
+                                        <td style="font-family: monospace; font-size: 12px;">${escapeHtml(r.dev || '-')}</td>
+                                        <td>${r.metric || '-'}</td>
+                                        <td>${status}</td>
+                                        <td>
+                                            <button class="btn btn-secondary" onclick="editStaticRoute(${i})">编辑</button>
+                                            <button class="btn btn-danger" onclick="deleteStaticRoute(${i})">删除</button>
+                                        </td>
+                                    </tr>
+                                `;
+                                }).join('')}
+                            </tbody>
+                        </table>
+                    `;
+                }
+            } catch (e) {
+                console.error('Load static routes failed:', e);
+                const sysDiv = document.getElementById('systemStaticRoutes');
+                if (sysDiv) sysDiv.innerHTML = '<div class="empty-state">加载静态路由失败</div>';
+            }
+        }
+
+        function openStaticRouteModal() {
+            document.getElementById('staticRouteModalTitle').textContent = '添加静态路由';
+            document.getElementById('staticRouteOriginalName').value = '';
+            document.getElementById('staticRouteName').value = '';
+            document.getElementById('staticRouteTarget').value = '';
+            document.getElementById('staticRouteVia').value = '';
+            document.getElementById('staticRouteDev').value = '';
+            document.getElementById('staticRouteMetric').value = '';
+            document.getElementById('staticRouteEnabled').checked = true;
+            document.getElementById('staticRouteError').style.display = 'none';
+            document.getElementById('staticRouteModal').style.display = 'flex';
+        }
+
+        function closeStaticRouteModal() {
+            document.getElementById('staticRouteModal').style.display = 'none';
+        }
+
+        function editStaticRoute(idx) {
+            const r = _customStaticRoutes[idx];
+            if (!r) return;
+            document.getElementById('staticRouteModalTitle').textContent = '编辑静态路由';
+            document.getElementById('staticRouteOriginalName').value = r.name || '';
+            document.getElementById('staticRouteName').value = r.name || '';
+            document.getElementById('staticRouteTarget').value = r.target || '';
+            document.getElementById('staticRouteVia').value = r.via || '';
+            document.getElementById('staticRouteDev').value = r.dev || '';
+            document.getElementById('staticRouteMetric').value = r.metric || '';
+            document.getElementById('staticRouteEnabled').checked = !!r.enabled;
+            document.getElementById('staticRouteError').style.display = 'none';
+            document.getElementById('staticRouteModal').style.display = 'flex';
+        }
+
+        async function submitStaticRoute(event) {
+            event.preventDefault();
+            const originalName = document.getElementById('staticRouteOriginalName').value;
+            const btn = document.getElementById('staticRouteSubmitBtn');
+            const err = document.getElementById('staticRouteError');
+            err.style.display = 'none';
+
+            const metricRaw = document.getElementById('staticRouteMetric').value.trim();
+            let metric = 0;
+            if (metricRaw !== '') {
+                metric = parseInt(metricRaw, 10);
+                if (isNaN(metric) || metric < 0) {
+                    err.textContent = '跃点数必须是非负整数';
+                    err.style.display = 'block';
+                    return;
+                }
+            }
+            const route = {
+                name: document.getElementById('staticRouteName').value.trim(),
+                target: document.getElementById('staticRouteTarget').value.trim(),
+                via: document.getElementById('staticRouteVia').value.trim(),
+                dev: document.getElementById('staticRouteDev').value.trim(),
+                metric: metric,
+                enabled: document.getElementById('staticRouteEnabled').checked
+            };
+            if (!route.target) {
+                err.textContent = '请填写目标网段';
+                err.style.display = 'block';
+                return;
+            }
+            if (!route.via && !route.dev) {
+                err.textContent = '网关和出接口至少填写一个';
+                err.style.display = 'block';
+                return;
+            }
+
+            const original = btn.textContent;
+            btn.disabled = true;
+            btn.textContent = '保存中...';
+            try {
+                const method = originalName ? 'PUT' : 'POST';
+                const url = originalName
+                    ? `/api/v1/static-routes?name=${encodeURIComponent(originalName)}`
+                    : '/api/v1/static-routes';
+                const res = await fetch(url, {
+                    method,
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(route)
+                });
+                const data = await res.json();
+                if (!res.ok) {
+                    err.textContent = data.message || '保存失败';
+                    err.style.display = 'block';
+                    return;
+                }
+                showToast(data.message || '静态路由已保存', 'success');
+                closeStaticRouteModal();
+                await loadStaticRoutes();
+            } catch (e) {
+                err.textContent = '保存失败，请稍后重试';
+                err.style.display = 'block';
+            } finally {
+                btn.disabled = false;
+                btn.textContent = original;
+            }
+        }
+
+        async function deleteStaticRoute(idx) {
+            const r = _customStaticRoutes[idx];
+            if (!r) return;
+            if (!confirm(`确定要删除静态路由 "${r.name}" 吗？`)) return;
+            try {
+                const res = await fetch(`/api/v1/static-routes?name=${encodeURIComponent(r.name)}`, {
+                    method: 'DELETE'
+                });
+                const data = await res.json();
+                if (!res.ok) {
+                    showToast(data.message || '删除失败', 'error');
+                    return;
+                }
+                showToast(data.message || '静态路由已删除', 'success');
+                await loadStaticRoutes();
+            } catch (e) {
+                showToast('删除失败，请稍后重试', 'error');
+            }
+        }
+

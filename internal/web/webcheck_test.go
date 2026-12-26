@@ -17,10 +17,10 @@ func TestIndexHTMLMerge(t *testing.T) {
 	if !strings.Contains(s, "<style>") {
 		t.Errorf("缺少 <style>")
 	}
-	if strings.Count(s, "<script>") != 3 {
-		t.Errorf("期望 3 个 script 块，实际 %d", strings.Count(s, "<script>"))
+	if strings.Count(s, "<script>") != 4 {
+		t.Errorf("期望 4 个 script 块，实际 %d", strings.Count(s, "<script>"))
 	}
-	for _, k := range []string{"loginModal", "setupModal", "securityModal", "ruleModal", "routingToggle", "customRules"} {
+	for _, k := range []string{"loginModal", "setupModal", "securityModal", "ruleModal", "staticRouteModal", "routingToggle", "customRules", "systemStaticRoutes", "customStaticRoutes", "ovpnInstallStatus", "ovpnRules", "ovpnLogs", "openvpnRuleModal", "function loadOpenVPN", "function installOpenVPN", "function submitOpenVPNRule"} {
 		if !strings.Contains(s, k) {
 			t.Errorf("页面缺少元素: %s", k)
 		}

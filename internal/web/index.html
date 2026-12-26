@@ -29,6 +29,7 @@
             <button class="tab active" onclick="showPage('dashboard', this)">状态概览</button>
             <button class="tab" onclick="showPage('clients', this)">客户端</button>
             <button class="tab" onclick="showPage('routing', this)">分流规则</button>
+            <button class="tab" onclick="showPage('openvpn', this); if (window.loadOpenVPN) loadOpenVPN();">OpenVPN</button>
         </div>
         
         <div id="dashboard" class="page active">
@@ -242,7 +243,232 @@
                     </div>
                 </div>
             </div>
+
+            <!-- 静态路由：系统静态路由只读展示 + 自定义静态路由管理 -->
+            <div class="card" style="margin-top: 20px;">
+                <div class="card-header">
+                    <h2 class="card-title">静态路由</h2>
+                    <button class="btn btn-primary" onclick="openStaticRouteModal()">添加静态路由</button>
+                </div>
+                <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 14px; line-height: 1.7;">
+                    系统静态路由来自 OpenWrt <code>/etc/config/network</code> 的 route 配置与内核主路由表（只读）。<br>
+                    自定义静态路由保存到 <code>routing.toml</code> 并下发到系统主路由表，独立生效，无需开启策略路由开关。
+                </div>
+
+                <div class="routing-card" style="margin-bottom: 16px;">
+                    <div class="routing-card-title">系统静态路由</div>
+                    <div id="systemStaticRoutes">
+                        <div class="loading">
+                            <div class="spinner"></div>
+                            <div>加载中...</div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="routing-card">
+                    <div class="routing-card-title">自定义静态路由</div>
+                    <div id="customStaticRoutes">
+                        <div class="loading">
+                            <div class="spinner"></div>
+                            <div>加载中...</div>
+                        </div>
+                    </div>
+                </div>
+            </div>
         </div>
+
+        <div id="openvpn" class="page">
+            <div class="card">
+                <div class="card-header">
+                    <h2 class="card-title">OpenVPN 客户端</h2>
+                    <span id="ovpnTopStatus" style="font-size: 12px; color: var(--text-muted);"></span>
+                </div>
+                <div style="font-size: 12px; color: var(--text-muted); line-height: 1.7; margin-bottom: 14px;">
+                    OpenVPN 以可选插件形式提供：主程序默认不包含 OpenVPN 二进制；首次启用时会自动下载并校验安装（优先从 OpenWrt 官方软件源下载 openvpn-openssl 与 liblzo2 安装包，失败时回退到 Release 静态编译版），也可手动点击「安装插件」。<br>
+                    插件数据目录固定在可执行文件同级的 <code>openvpn/</code> 目录（路由器上即 USB 安装目录内）；.ovpn 与账号密码仅保存在该目录（0600），接口不会回显私钥内容。
+                </div>
+
+                <div class="routing-card" style="margin-bottom: 16px;">
+                    <div class="routing-card-title">OpenVPN 插件</div>
+                    <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
+                        <span id="ovpnInstallStatus" style="font-size: 13px;">检测中...</span>
+                        <button class="btn btn-primary" id="ovpnInstallBtn" onclick="installOpenVPN()">安装插件</button>
+                    </div>
+                    <div id="ovpnBinaryPath" style="font-size: 12px; color: var(--text-muted); margin-top: 8px; font-family: monospace; word-break: break-all;"></div>
+                </div>
+
+                <div class="routing-card" style="margin-bottom: 16px;">
+                    <div class="routing-card-title">连接设置</div>
+                    <div class="form-group">
+                        <label class="form-label">底层物理 WAN（承载 OpenVPN 连接）</label>
+                        <select class="form-select" id="ovpnBindWAN"></select>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label">分流模式</label>
+                        <select class="form-select" id="ovpnMode">
+                            <option value="split">规则分流（指定设备 / 源 IP / 目标 IP / 域名走 VPN）</option>
+                            <option value="global">全局模式（所有 LAN 设备走 VPN）</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label">LAN 接口</label>
+                        <input class="form-input" id="ovpnLanInterface" placeholder="br-lan">
+                        <div style="font-size: 12px; color: var(--text-muted); margin-top: 4px;">仅匹配从该 LAN 接口进入的转发流量（OpenWrt 通常为 br-lan）</div>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label">VPN 路由表编号</label>
+                        <input type="number" class="form-input" id="ovpnTable" min="1" max="252" placeholder="102">
+                        <div style="font-size: 12px; color: var(--text-muted); margin-top: 4px;">默认 102；不可与 WAN（100/101）或 ShellClash（200/201/2022）冲突</div>
+                    </div>
+                    <div class="form-group">
+                        <div class="form-check">
+                            <input type="checkbox" class="form-check-input" id="ovpnBlockIPv6">
+                            <label class="form-check-label" for="ovpnBlockIPv6">连接期间阻断转发 IPv6（防止公网 IPv6 绕过 VPN 泄漏）</label>
+                        </div>
+                    </div>
+                    <div class="form-group">
+                        <div class="form-check">
+                            <input type="checkbox" class="form-check-input" id="ovpnEnabled">
+                            <label class="form-check-label" for="ovpnEnabled">启用 OpenVPN 客户端（保存后立即连接）</label>
+                        </div>
+                    </div>
+                    <button class="btn btn-primary" onclick="saveOpenVPNConfig()">保存并应用</button>
+                </div>
+
+                <div class="routing-card" style="margin-bottom: 16px;">
+                    <div class="routing-card-title">.ovpn 配置与账号密码</div>
+                    <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 10px; line-height: 1.7;">
+                        请上传包含完整证书与私钥的客户端 .ovpn（私钥保存后不会在页面/接口回显）；程序生成运行时配置时会剥离 <code>redirect-gateway</code>、<code>route</code>、<code>up/down</code> 等指令，由本工具通过独立路由表接管分流。
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label">选择 .ovpn 文件</label>
+                        <input type="file" class="form-input" id="ovpnFile" accept=".ovpn,.conf,.txt">
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label">OpenVPN 用户名（配置含 auth-user-pass 时填写）</label>
+                        <input class="form-input" id="ovpnUsername" autocomplete="off">
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label">OpenVPN 密码</label>
+                        <input type="password" class="form-input" id="ovpnPassword" autocomplete="new-password">
+                    </div>
+                    <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px;">
+                        <button class="btn btn-primary" onclick="uploadOvpn()">上传并保存 .ovpn</button>
+                        <button class="btn btn-secondary" onclick="saveOvpnAuth()">仅保存账号密码</button>
+                        <button class="btn btn-danger" onclick="deleteOvpn()">删除 .ovpn</button>
+                    </div>
+                    <div id="ovpnUploadStatus" style="font-size: 12px; color: var(--text-muted); line-height: 1.8;"></div>
+                </div>
+
+                <div class="routing-card" style="margin-bottom: 16px;">
+                    <div class="routing-card-title" style="display: flex; align-items: center; justify-content: space-between;">
+                        <span>分流规则（split 模式）</span>
+                        <button class="btn btn-primary" onclick="openOpenVPNRuleModal(-1)">添加分流规则</button>
+                    </div>
+                    <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 8px; line-height: 1.7;">
+                        每条规则内的设备（源 MAC）、源 IP、目标 IP、域名为「或」关系；域名规则依赖 <code>routing.toml</code> 的 <code>dnsmasq_conf_dir</code>。未命中的流量仍按原有 WAN 分流规则走。
+                    </div>
+                    <div id="ovpnRules"></div>
+                </div>
+
+                <div class="routing-card">
+                    <div class="routing-card-title">连接状态与日志</div>
+                    <div id="ovpnConnStatus" style="font-size: 13px; line-height: 1.9;"></div>
+                    <pre id="ovpnLogs" style="margin-top: 10px; max-height: 260px; overflow: auto; background: #0d1117; color: #c9d1d9; padding: 10px; border-radius: 6px; font-size: 12px; line-height: 1.5; white-space: pre-wrap;"></pre>
+                    <div id="ovpnLogPath" style="font-size: 12px; color: var(--text-muted); margin-top: 6px;"></div>
+                </div>
+            </div>
+        </div>
+
+        <div id="openvpnRuleModal" class="modal-overlay" style="display: none;">
+            <div class="modal">
+                <div class="modal-header">
+                    <h3 class="modal-title" id="ovpnRuleModalTitle">添加 VPN 分流规则</h3>
+                    <button class="modal-close" onclick="closeOpenVPNRuleModal()">&times;</button>
+                </div>
+                <form onsubmit="submitOpenVPNRule(event)">
+                    <input type="hidden" id="ovpnRuleEditIdx">
+                    <div class="form-group">
+                        <label class="form-label">规则名称 *</label>
+                        <input type="text" class="form-input" id="ovpnRuleName" placeholder="例如：PS5 走 VPN" required>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label">设备 MAC（每行一个）</label>
+                        <textarea class="form-textarea" id="ovpnRuleDevices" placeholder="00:11:22:33:44:55"></textarea>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label">源 IP / CIDR（每行一个）</label>
+                        <textarea class="form-textarea" id="ovpnRuleSrcIPs" placeholder="192.168.1.100&#10;192.168.1.0/24"></textarea>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label">目标 IP / CIDR（每行一个）</label>
+                        <textarea class="form-textarea" id="ovpnRuleDstIPs" placeholder="1.2.3.4&#10;10.0.0.0/8"></textarea>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label">目标域名（每行一个，需配置 dnsmasq_conf_dir）</label>
+                        <textarea class="form-textarea" id="ovpnRuleDomains" placeholder="example.com"></textarea>
+                    </div>
+                    <div class="form-group">
+                        <div class="form-check">
+                            <input type="checkbox" class="form-check-input" id="ovpnRuleEnabled" checked>
+                            <label class="form-check-label" for="ovpnRuleEnabled">启用规则</label>
+                        </div>
+                    </div>
+                    <div id="ovpnRuleError" style="color: #ef5350; font-size: 12px; margin-bottom: 8px; display: none;"></div>
+                    <div class="modal-footer">
+                        <button type="button" class="btn btn-secondary" onclick="closeOpenVPNRuleModal()">取消</button>
+                        <button type="submit" class="btn btn-primary">保存</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+
+    <!-- 静态路由编辑弹窗 -->
+    <div id="staticRouteModal" class="modal-overlay" style="display: none;">
+        <div class="modal">
+            <div class="modal-header">
+                <h3 class="modal-title" id="staticRouteModalTitle">添加静态路由</h3>
+                <button class="modal-close" onclick="closeStaticRouteModal()">&times;</button>
+            </div>
+            <form id="staticRouteForm" onsubmit="submitStaticRoute(event)">
+                <input type="hidden" id="staticRouteOriginalName">
+                <div class="form-group">
+                    <label class="form-label">名称</label>
+                    <input type="text" class="form-input" id="staticRouteName" placeholder="例如：内网2走 WAN2（留空默认使用目标网段）">
+                </div>
+                <div class="form-group">
+                    <label class="form-label">目标网段 *</label>
+                    <input type="text" class="form-input" id="staticRouteTarget" placeholder="例如：192.168.2.0/24 或 10.0.0.5" required>
+                    <div style="font-size: 12px; color: var(--text-muted); margin-top: 4px;">支持 CIDR；单个 IP 会自动按 /32（IPv6 为 /128）处理</div>
+                </div>
+                <div class="form-group">
+                    <label class="form-label">网关</label>
+                    <input type="text" class="form-input" id="staticRouteVia" placeholder="例如：192.168.1.1">
+                </div>
+                <div class="form-group">
+                    <label class="form-label">出接口（设备名）</label>
+                    <input type="text" class="form-input" id="staticRouteDev" list="staticRouteDevList" placeholder="例如：pppoe-wan_2">
+                    <datalist id="staticRouteDevList"></datalist>
+                    <div style="font-size: 12px; color: var(--text-muted); margin-top: 4px;">网关与出接口至少填写一个；可下拉选择已配置的 WAN 设备名</div>
+                </div>
+                <div class="form-group">
+                    <label class="form-label">跃点数（Metric，可选）</label>
+                    <input type="number" class="form-input" id="staticRouteMetric" min="0" placeholder="留空不指定">
+                </div>
+                <div class="form-group">
+                    <div class="form-check">
+                        <input type="checkbox" class="form-check-input" id="staticRouteEnabled" checked>
+                        <label class="form-check-label" for="staticRouteEnabled">启用路由</label>
+                    </div>
+                </div>
+                <div id="staticRouteError" style="color: #ef5350; font-size: 12px; margin-bottom: 8px; display: none;"></div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" onclick="closeStaticRouteModal()">取消</button>
+                    <button type="submit" class="btn btn-primary" id="staticRouteSubmitBtn">保存</button>
+                </div>
+            </form>
+        </div>
+    </div>
 
     <div id="ruleModal" class="modal-overlay" style="display: none;">
         <div class="modal">
@@ -330,6 +556,7 @@
     {{JS_CORE}}
 {{JS_DASHBOARD}}
 {{JS_ROUTING}}
+{{JS_OPENVPN}}
     <!-- 安全设置弹窗（需登录后可见） -->
     <div id="securityModal" class="modal-overlay" style="display: none;">
         <div class="modal" style="max-width: 440px;">

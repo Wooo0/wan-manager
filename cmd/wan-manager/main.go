@@ -19,9 +19,9 @@ import (
 	"github.com/Wooo0/wan-manager/internal/config"
 	"github.com/Wooo0/wan-manager/internal/dpi"
 	"github.com/Wooo0/wan-manager/internal/isp"
-	ispdata "github.com/Wooo0/wan-manager/internal/rules/ispdata"
 	"github.com/Wooo0/wan-manager/internal/routing"
 	"github.com/Wooo0/wan-manager/internal/rules"
+	ispdata "github.com/Wooo0/wan-manager/internal/rules/ispdata"
 )
 
 var version = "dev"
@@ -170,10 +170,9 @@ func main() {
 		log.Printf("DPI 检测器启动失败: %v", err)
 	}
 
-	if routingCfg.Enabled {
-		if err := routingManager.Start(); err != nil {
-			log.Printf("启动策略路由失败: %v", err)
-		}
+	// 即使策略路由关闭也会应用自定义静态路由，因此始终启动管理器
+	if err := routingManager.Start(); err != nil {
+		log.Printf("启动路由管理器失败: %v", err)
 	}
 
 	mux := http.NewServeMux()
@@ -268,10 +267,8 @@ func main() {
 		dpiDetector.Stop()
 	}
 
-	// 停止策略路由
-	if routingCfg.Enabled {
-		routingManager.Stop()
-	}
+	// 停止策略路由并清理自定义静态路由
+	routingManager.Stop()
 
 	log.Println("服务已停止")
 }

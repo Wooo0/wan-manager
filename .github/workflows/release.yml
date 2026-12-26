@@ -41,9 +41,108 @@ jobs:
           GOARCH: arm64
           CGO_ENABLED: 0
         run: |
+          mkdir -p dist
           go build -ldflags "-s -w -X main.version=${{ steps.version.outputs.version }}" \
             -o dist/wan-manager \
             ./cmd/wan-manager
+
+      # OpenVPN 作为可选插件单独发布（主程序默认不内置）：
+      # 面板「安装插件」优先从 OpenWrt 官方软件源下载 openvpn-openssl + liblzo2 的 .ipk（免自行编译），
+      # 软件源不可用时回退到这里的静态编译资产：用 aarch64-linux-musl 交叉工具链静态编译
+      # OpenSSL + LZO + LZ4 + OpenVPN，产出 openvpn-linux-arm64-musl.tar.gz 与 .sha256。
+      - name: 安装交叉编译依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends make perl curl ca-certificates file binutils
+
+      - name: 下载 aarch64 musl 交叉工具链
+        run: |
+          set -e
+          cd /tmp
+          curl -fL --retry 3 --retry-delay 3 -o musl-cross.tgz https://musl.cc/aarch64-linux-musl-cross.tgz
+          tar -xzf musl-cross.tgz -C /opt
+          echo "/opt/aarch64-linux-musl-cross/bin" >> "$GITHUB_PATH"
+
+      - name: 交叉编译静态 OpenVPN 插件
+        run: |
+          set -euo pipefail
+          export PATH="/opt/aarch64-linux-musl-cross/bin:$PATH"
+          CROSS="aarch64-linux-musl-"
+          export CC="${CROSS}gcc" AR="${CROSS}ar" RANLIB="${CROSS}ranlib" STRIP="${CROSS}strip"
+          WORK="$RUNNER_TEMP/openvpn-build"
+          mkdir -p "$WORK/stage/lib" "$WORK/stage/include"
+          cd "$WORK"
+
+          # LZO（OpenVPN comp-lzo 兼容）
+          curl -fsSL --retry 3 -o lzo.tar.gz https://www.oberhumer.com/opensource/lzo/download/lzo-2.10.tar.gz
+          tar -xzf lzo.tar.gz
+          cd lzo-2.10
+          ./configure --host=aarch64-linux-musl --prefix="$WORK/stage" \
+            --enable-static --disable-shared CC="$CC" AR="$AR" RANLIB="$RANLIB" \
+            CFLAGS="-O2 -fPIC" >/dev/null
+          make -j"$(nproc)" >/dev/null
+          make install >/dev/null
+
+          # OpenSSL 3（静态 libssl/libcrypto）
+          cd "$WORK"
+          curl -fsSL --retry 3 -o openssl.tar.gz \
+            https://github.com/openssl/openssl/releases/download/openssl-3.0.15/openssl-3.0.15.tar.gz \
+            || curl -fsSL --retry 3 -o openssl.tar.gz https://www.openssl.org/source/old/3.0/openssl-3.0.15.tar.gz
+          tar -xzf openssl.tar.gz
+          cd openssl-3.0.15
+          ./Configure linux-aarch64 no-shared no-tests no-docs no-apps no-legacy \
+            --prefix="$WORK/stage" --openssldir=/etc/ssl \
+            --cross-compile-prefix="$CROSS" CFLAGS="-O2 -fPIC" >/dev/null
+          make -j"$(nproc)" build_libs >/dev/null
+          make install_sw >/dev/null
+
+          # LZ4（静态库）
+          cd "$WORK"
+          curl -fsSL --retry 3 -o lz4.tar.gz https://github.com/lz4/lz4/archive/refs/tags/v1.9.4.tar.gz
+          tar -xzf lz4.tar.gz
+          cd lz4-1.9.4/lib
+          make -j"$(nproc)" liblz4.a CC="$CC" AR="$AR" RANLIB="$RANLIB" CFLAGS="-O2 -fPIC" >/dev/null
+          cp liblz4.a "$WORK/stage/lib/"
+          cp lz4.h lz4hc.h lz4frame.h lz4frame_static.h "$WORK/stage/include/"
+
+          # OpenVPN 2.6 静态链接
+          cd "$WORK"
+          curl -fsSL --retry 3 -o openvpn.tar.gz https://swupdate.openvpn.org/community/releases/openvpn-2.6.12.tar.gz \
+            || curl -fsSL --retry 3 -o openvpn.tar.gz https://github.com/OpenVPN/openvpn/releases/download/v2.6.12/openvpn-2.6.12.tar.gz
+          tar -xzf openvpn.tar.gz
+          cd openvpn-2.6.12
+          ./configure --host=aarch64-linux-musl --prefix=/usr \
+            --disable-dependency-tracking --disable-debug --disable-systemd \
+            --disable-dco --disable-plugin-auth-pam \
+            --enable-lzo --enable-lz4 \
+            CC="$CC" AR="$AR" RANLIB="$RANLIB" STRIP="$STRIP" \
+            OPENSSL_CFLAGS="-I$WORK/stage/include" \
+            OPENSSL_LIBS="-L$WORK/stage/lib -lssl -lcrypto" \
+            LZO_CFLAGS="-I$WORK/stage/include" \
+            LZO_LIBS="-L$WORK/stage/lib -llzo2" \
+            LZ4_CFLAGS="-I$WORK/stage/include" \
+            LZ4_LIBS="-L$WORK/stage/lib -llz4" \
+            CFLAGS="-O2 -fno-pie -I$WORK/stage/include" \
+            LDFLAGS="-static -no-pie -L$WORK/stage/lib" >/dev/null
+          make -j"$(nproc)" >/dev/null
+
+          BIN="$WORK/openvpn-2.6.12/src/openvpn/openvpn"
+          "$STRIP" "$BIN"
+          file "$BIN"
+          if readelf -d "$BIN" 2>/dev/null | grep -q NEEDED; then
+            echo "OpenVPN 不是静态链接:" >&2
+            readelf -d "$BIN" >&2
+            exit 1
+          fi
+
+          mkdir -p "$WORK/pkg/openvpn-linux-arm64-musl"
+          cp "$BIN" "$WORK/pkg/openvpn-linux-arm64-musl/openvpn"
+          cd "$WORK/pkg"
+          tar -czf "$GITHUB_WORKSPACE/dist/openvpn-linux-arm64-musl.tar.gz" openvpn-linux-arm64-musl
+          cd "$GITHUB_WORKSPACE/dist"
+          sha256sum openvpn-linux-arm64-musl.tar.gz > openvpn-linux-arm64-musl.tar.gz.sha256
+          ls -lh openvpn-linux-arm64-musl.tar.gz*
+          cat openvpn-linux-arm64-musl.tar.gz.sha256
 
       - name: 打包发布文件
         run: |
@@ -71,6 +170,8 @@ jobs:
         with:
           files: |
             dist/wan-manager-linux-arm64.tar.gz
+            dist/openvpn-linux-arm64-musl.tar.gz
+            dist/openvpn-linux-arm64-musl.tar.gz.sha256
             dist/install.sh
             dist/wan-manager.sh
           generate_release_notes: true

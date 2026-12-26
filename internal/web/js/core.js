@@ -338,6 +338,8 @@
 
             await loadVersion();
             await loadRouting();
+            await loadStaticRoutes();
+            await loadOpenVPN();
             loadGameLibrary();
             
             try {

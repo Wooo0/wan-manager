@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Wooo0/wan-manager/internal/dpi"
+	"github.com/Wooo0/wan-manager/internal/openvpn"
 	"github.com/Wooo0/wan-manager/internal/rules"
 	ispdata "github.com/Wooo0/wan-manager/internal/rules/ispdata"
 )
@@ -50,27 +51,37 @@ const (
 
 // Manager 策略路由管理器
 type Manager struct {
-	mu           sync.RWMutex
-	config       *RoutingConfig
-	wanTable     map[string]int // WAN 名称 -> 路由表编号
-	wanInterface map[string]string // WAN 名称 -> 实际网络设备名（如 pppoe-wan），用于查网关/探活
-	active       bool
-	noSysTools   bool              // 开发环境无 ipset/iptables 时跳过系统操作
-	detector     dpi.Detector
-	appSets      map[string]string        // app名称 -> ipset名称（动态维护）
-	ispWAN       map[string]string        // 运营商(telecom/unicom/mobile) -> WAN 名称
-	ispDataSource map[string]ispdata.Source
-	ispLoaded    map[string][]string      // 启动时加载的运营商 IP 段（Reload 时自动重新合并，防止保存/热重载清空）
-	gameRulesDir string
+	mu                  sync.RWMutex
+	config              *RoutingConfig
+	wanTable            map[string]int    // WAN 名称 -> 路由表编号
+	wanInterface        map[string]string // WAN 名称 -> 实际网络设备名（如 pppoe-wan），用于查网关/探活
+	active              bool
+	noSysTools          bool // 开发环境无 ipset/iptables 时跳过系统操作
+	detector            dpi.Detector
+	appSets             map[string]string // app名称 -> ipset名称（动态维护）
+	ispWAN              map[string]string // 运营商(telecom/unicom/mobile) -> WAN 名称
+	ispDataSource       map[string]ispdata.Source
+	ispLoaded           map[string][]string // 启动时加载的运营商 IP 段（Reload 时自动重新合并，防止保存/热重载清空）
+	gameRulesDir        string
 	ispMappingRefresher func() map[string]string // 启动/重载时刷新 ISP 映射的回调
+	appliedStaticRoutes []StaticRoute            // 已下发成功的自定义静态路由（供清理与状态展示）
 
-	proxyStop    chan struct{}      // 停止代理节点定时同步的信号
-	proxyStopMu  sync.Mutex         // 保护 proxyStop 的启停
-	proxyResult  *ProxySyncResult   // 最近一次代理节点同步结果（供 API 展示）
-	proxyResultMu sync.Mutex        // 保护 proxyResult
+	vpn            *openvpn.Manager // OpenVPN 客户端插件进程管理
+	vpnRulesActive bool             // VPN 分流规则（ipset/iptables/ip rule）是否已下发
+	vpnAppliedDev  string           // 已配置路由/NAT 的 VPN tun 设备名
+	vpnTable       int              // 当前 VPN 路由表编号
+	vpnLan         string           // 当前 VPN 规则绑定的 LAN 接口
+	vpnPinIP       string           // 已固定的 OpenVPN 服务端 /32 路由地址
+	vpnV6Blocked   bool             // 是否已下发 IPv6 防泄漏丢弃规则
+	vpnWatchStop   chan struct{}    // VPN 连接状态巡检协程停止信号
 
-	cmds     []string // 开发/Mock 模式记录的命令（无系统工具时 runCmd 记录，供测试断言）
-	cmdsMu   sync.Mutex
+	proxyStop     chan struct{}    // 停止代理节点定时同步的信号
+	proxyStopMu   sync.Mutex       // 保护 proxyStop 的启停
+	proxyResult   *ProxySyncResult // 最近一次代理节点同步结果（供 API 展示）
+	proxyResultMu sync.Mutex       // 保护 proxyResult
+
+	cmds   []string // 开发/Mock 模式记录的命令（无系统工具时 runCmd 记录，供测试断言）
+	cmdsMu sync.Mutex
 
 	wanHealth    map[string]bool // WAN 名 -> 在线状态（故障联动探测结果）
 	healthMu     sync.Mutex      // 保护 wanHealth
@@ -132,6 +143,9 @@ func (m *Manager) WANList() []string {
 
 // NewManager 创建策略路由管理器
 func NewManager(config *RoutingConfig, wanInterfaces []string) *Manager {
+	if config != nil {
+		config.OpenVPN.Normalize()
+	}
 	m := &Manager{
 		config:       config,
 		wanTable:     make(map[string]int),
@@ -140,6 +154,7 @@ func NewManager(config *RoutingConfig, wanInterfaces []string) *Manager {
 		ispWAN:       make(map[string]string),
 		wanHealth:    make(map[string]bool),
 		v6WANs:       make(map[string]bool),
+		vpn:          openvpn.NewManager(),
 	}
 
 	// 检查 ipset 是否可用（Windows/开发环境跳过系统操作）
@@ -249,7 +264,18 @@ func (m *Manager) Start() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	// 自定义静态路由独立于策略路由总开关，始终应用
+	m.applyStaticRoutesLocked()
+	// OpenVPN 客户端插件同样独立于策略路由总开关
+	m.applyVPNLocked()
+	m.ensureVPNWatchLocked()
+
 	if !m.config.Enabled {
+		if m.config.OpenVPN.Enabled && m.config.DNSMasqDir != "" {
+			if err := m.writeDNSMasqConf(); err != nil {
+				log.Printf("生成 dnsmasq 域名分流配置失败: %v", err)
+			}
+		}
 		log.Println("策略路由未启用")
 		return nil
 	}
@@ -317,6 +343,15 @@ func (m *Manager) Stop() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	// 自定义静态路由独立于策略路由是否激活，始终清理
+	m.cleanupStaticRoutesLocked()
+	// 停止 OpenVPN 巡检、清理其分流规则并终止进程
+	m.stopVPNWatchLocked()
+	m.cleanupVPNLocked()
+	if m.vpn != nil {
+		m.vpn.Stop()
+	}
+
 	if !m.active {
 		return nil
 	}
@@ -350,6 +385,11 @@ func (m *Manager) Stop() error {
 func (m *Manager) Reload(config *RoutingConfig) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	// 先清理上一轮自定义静态路由（策略路由关闭时也会清理/重建）
+	m.cleanupStaticRoutesLocked()
+	// 清理上一轮 VPN 分流规则（OpenVPN 进程由 Apply 按配置指纹决定是否重启）
+	m.cleanupVPNLocked()
 
 	// 先停止
 	if m.active {
@@ -397,13 +437,22 @@ func (m *Manager) Reload(config *RoutingConfig) error {
 			m.startProxySync()
 		}
 		m.startHealthMonitor()
-		if err := m.writeDNSMasqConf(); err != nil {
-			log.Printf("生成 dnsmasq 域名分流配置失败: %v", err)
-		}
 		m.active = true
 		log.Println("策略路由重新加载成功")
 	}
 
+	// dnsmasq 域名分流：策略路由或 OpenVPN 任一启用时都需要生成（含 VPN 域名 -> vpn_dst）
+	if config.DNSMasqDir != "" && (config.Enabled || config.OpenVPN.Enabled) {
+		if err := m.writeDNSMasqConf(); err != nil {
+			log.Printf("生成 dnsmasq 域名分流配置失败: %v", err)
+		}
+	}
+
+	// 应用最新的自定义静态路由（与策略路由开关无关）
+	m.applyStaticRoutesLocked()
+	// 应用最新的 OpenVPN 配置与分流规则
+	m.applyVPNLocked()
+	m.ensureVPNWatchLocked()
 	return nil
 }
 
@@ -442,6 +491,20 @@ func (m *Manager) GetConfigCopy() *RoutingConfig {
 			if m.config.Rules[i].Apps != nil {
 				cp.Rules[i].Apps = append([]string(nil), m.config.Rules[i].Apps...)
 			}
+		}
+	}
+	if m.config.StaticRoutes != nil {
+		cp.StaticRoutes = append([]StaticRoute(nil), m.config.StaticRoutes...)
+	}
+	if m.config.OpenVPN.Rules != nil {
+		cp.OpenVPN.Rules = make([]openvpn.Rule, len(m.config.OpenVPN.Rules))
+		copy(cp.OpenVPN.Rules, m.config.OpenVPN.Rules)
+		for i := range cp.OpenVPN.Rules {
+			src := m.config.OpenVPN.Rules[i]
+			cp.OpenVPN.Rules[i].Devices = append([]string(nil), src.Devices...)
+			cp.OpenVPN.Rules[i].SrcIPs = append([]string(nil), src.SrcIPs...)
+			cp.OpenVPN.Rules[i].DstIPs = append([]string(nil), src.DstIPs...)
+			cp.OpenVPN.Rules[i].Domains = append([]string(nil), src.Domains...)
 		}
 	}
 	return &cp
@@ -602,6 +665,21 @@ func (m *Manager) dnsmasqDomainConfs() []string {
 				continue
 			}
 			lines = append(lines, fmt.Sprintf("ipset=/%s/%s", d, setName))
+		}
+	}
+	// OpenVPN 域名分流：解析结果自动灌入 vpn_dst，命中后走 VPN 路由表
+	if m.config.OpenVPN.Enabled && m.config.OpenVPN.Mode != openvpn.ModeGlobal {
+		for _, rule := range m.config.OpenVPN.Rules {
+			if !rule.Enabled {
+				continue
+			}
+			for _, d := range rule.Domains {
+				d = strings.TrimSpace(d)
+				if d == "" {
+					continue
+				}
+				lines = append(lines, fmt.Sprintf("ipset=/%s/%s", d, vpnDstSet))
+			}
 		}
 	}
 	return lines

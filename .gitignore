@@ -23,6 +23,10 @@ Thumbs.db
 *.log
 *.pid
 
+# OpenVPN 用户配置与插件运行时数据（可能包含私钥，绝不入库）
+*.ovpn
+/openvpn/
+
 # 本地测试文件
 test_config.toml
 test_logos/

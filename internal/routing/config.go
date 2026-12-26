@@ -5,32 +5,35 @@ import (
 	"os"
 
 	"github.com/BurntSushi/toml"
+	"github.com/Wooo0/wan-manager/internal/openvpn"
 )
 
 // RoutingConfig 策略路由配置
 type RoutingConfig struct {
-	Enabled      bool         `toml:"enabled" json:"enabled"`
-	DefaultWAN   string       `toml:"default_wan" json:"default_wan"`
-	BalanceMode  string       `toml:"balance_mode" json:"balance_mode"`
-	BalanceRatio string       `toml:"balance_ratio" json:"balance_ratio"`
-	ISP          ISPConfig    `toml:"isp" json:"isp"`
-	Proxy        ProxyConfig  `toml:"proxy" json:"proxy"` // 代理节点固定选路（解析 ShellClash config.yaml）
-	Rules        []Rule       `toml:"rules" json:"rules"`
-	GameRulesDir string       `toml:"game_rules_dir" json:"game_rules_dir"` // 游戏 .rules 目录；为空时默认 rules/game（相对于二进制）
-	DNSMasqDir   string       `toml:"dnsmasq_conf_dir" json:"dnsmasq_conf_dir"` // dnsmasq 配置目录（写 ipset=/域名/集合 片段）；为空则不生成域名规则配置
-	EnableV6     bool         `toml:"enable_ipv6" json:"enable_ipv6"`      // 是否启用 IPv6 双栈分流（镜像 ip6tables + ip -6 rule）
-	MWAN3Config  *MWAN3Config `json:"mwan3_config,omitempty"`
+	Enabled      bool           `toml:"enabled" json:"enabled"`
+	DefaultWAN   string         `toml:"default_wan" json:"default_wan"`
+	BalanceMode  string         `toml:"balance_mode" json:"balance_mode"`
+	BalanceRatio string         `toml:"balance_ratio" json:"balance_ratio"`
+	ISP          ISPConfig      `toml:"isp" json:"isp"`
+	Proxy        ProxyConfig    `toml:"proxy" json:"proxy"` // 代理节点固定选路（解析 ShellClash config.yaml）
+	Rules        []Rule         `toml:"rules" json:"rules"`
+	StaticRoutes []StaticRoute  `toml:"static_routes" json:"static_routes"`       // 自定义静态路由（独立于策略路由开关生效）
+	OpenVPN      openvpn.Config `toml:"openvpn" json:"openvpn"`                   // OpenVPN 客户端插件（独立于策略路由开关生效）
+	GameRulesDir string         `toml:"game_rules_dir" json:"game_rules_dir"`     // 游戏 .rules 目录；为空时默认 rules/game（相对于二进制）
+	DNSMasqDir   string         `toml:"dnsmasq_conf_dir" json:"dnsmasq_conf_dir"` // dnsmasq 配置目录（写 ipset=/域名/集合 片段）；为空则不生成域名规则配置
+	EnableV6     bool           `toml:"enable_ipv6" json:"enable_ipv6"`           // 是否启用 IPv6 双栈分流（镜像 ip6tables + ip -6 rule）
+	MWAN3Config  *MWAN3Config   `json:"mwan3_config,omitempty"`
 }
 
 // ISPConfig 运营商分流配置
 type ISPConfig struct {
-	Enabled    bool              `toml:"enabled" json:"enabled"`     // 是否启用运营商分流（按目的 IP 所属运营商选路）
+	Enabled    bool              `toml:"enabled" json:"enabled"`         // 是否启用运营商分流（按目的 IP 所属运营商选路）
 	AutoDetect bool              `toml:"auto_detect" json:"auto_detect"` // 启动时检测各 WAN 的运营商并自动映射（默认 true）
 	WANMapping map[string]string `toml:"wan_mapping" json:"wan_mapping"` // 手动指定 WAN 名 -> 运营商(telecom/unicom/mobile)，覆盖/补充自动检测
-	Telecom    []string          `toml:"telecom" json:"telecom"`     // 电信 IP 段（可空，由加载器从公开源自动填充）
-	Unicom     []string          `toml:"unicom" json:"unicom"`      // 联通 IP 段
-	Mobile     []string          `toml:"mobile" json:"mobile"`      // 移动 IP 段
-	Unmatched  string            `toml:"unmatched" json:"unmatched"` // 未匹配到任何运营商时的出口：""=随机/默认路由，否则指定 WAN 名（如 wan1/wan2）
+	Telecom    []string          `toml:"telecom" json:"telecom"`         // 电信 IP 段（可空，由加载器从公开源自动填充）
+	Unicom     []string          `toml:"unicom" json:"unicom"`           // 联通 IP 段
+	Mobile     []string          `toml:"mobile" json:"mobile"`           // 移动 IP 段
+	Unmatched  string            `toml:"unmatched" json:"unmatched"`     // 未匹配到任何运营商时的出口：""=随机/默认路由，否则指定 WAN 名（如 wan1/wan2）
 }
 
 // Rule 分流规则
@@ -67,7 +70,9 @@ func DefaultRoutingConfig() *RoutingConfig {
 			WAN:          "wan1",
 			SyncInterval: 300,
 		},
-		Rules: []Rule{},
+		Rules:        []Rule{},
+		StaticRoutes: []StaticRoute{},
+		OpenVPN:      openvpn.DefaultConfig(),
 	}
 }
 
@@ -90,6 +95,8 @@ func LoadRoutingConfig(path string) (*RoutingConfig, error) {
 	if _, err := toml.Decode(string(data), cfg); err != nil {
 		return nil, fmt.Errorf("解析路由配置文件失败: %w", err)
 	}
+	// 补齐 [openvpn] 缺省值（旧配置无该段 / 仅写了部分字段）
+	cfg.OpenVPN.Normalize()
 
 	return cfg, nil
 }

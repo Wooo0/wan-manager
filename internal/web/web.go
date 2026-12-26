@@ -46,7 +46,7 @@ func IndexHTML() ([]byte, error) {
 			return
 		}
 		skeleton = []byte(strings.ReplaceAll(string(skeleton), "{{STYLE}}", "<style>\n"+string(css)+"\n</style>"))
-		for _, mod := range []string{"core", "dashboard", "routing"} {
+		for _, mod := range []string{"core", "dashboard", "routing", "openvpn"} {
 			replace("{{JS_"+strings.ToUpper(mod)+"}}", "js/"+mod+".js", true)
 		}
 		indexHTMLData = skeleton

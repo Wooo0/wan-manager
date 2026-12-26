@@ -221,7 +221,7 @@ func (h *APIHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if req.Username != h.username || req.Password != h.password {
 		w.WriteHeader(http.StatusUnauthorized)
 		json.NewEncoder(w).Encode(map[string]interface{}{
-			"message": "用户名或密码错误",
+			"message":   "用户名或密码错误",
 			"auth_mode": "login",
 		})
 		return
@@ -345,12 +345,12 @@ func (h *APIHandler) handleSecurity(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		EnableLogin     *bool  `json:"enable_login"`
-		Username        string `json:"username"`
-		Password        string `json:"password"`
-		ConfirmPassword string `json:"confirm_password"`
+		EnableLogin     *bool   `json:"enable_login"`
+		Username        string  `json:"username"`
+		Password        string  `json:"password"`
+		ConfirmPassword string  `json:"confirm_password"`
 		Token           *string `json:"token"` // 非空=设置；配合 clear_token 清除
-		ClearToken      bool   `json:"clear_token"`
+		ClearToken      bool    `json:"clear_token"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
@@ -445,6 +445,10 @@ func (h *APIHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/game-library", h.authMiddleware(h.handleGameLibrary))
 	mux.HandleFunc("/api/v1/game-library/update", h.authMiddleware(h.handleGameLibraryUpdate))
 	mux.HandleFunc("/api/v1/proxy-nodes", h.authMiddleware(h.handleProxyNodes))
+	mux.HandleFunc("/api/v1/static-routes", h.authMiddleware(h.handleStaticRoutes))
+	mux.HandleFunc("/api/v1/openvpn", h.authMiddleware(h.handleOpenVPN))
+	mux.HandleFunc("/api/v1/openvpn/install", h.authMiddleware(h.handleOpenVPNInstall))
+	mux.HandleFunc("/api/v1/openvpn/ovpn", h.authMiddleware(h.handleOpenVPNOvpn))
 	mux.HandleFunc("/api/v1/security", h.authMiddleware(h.handleSecurity))
 	mux.HandleFunc("/api/v1/events", h.authMiddleware(h.handleEvents))
 	mux.HandleFunc("/api/v1/wan/latency", h.authMiddleware(h.handleWANLatency))
@@ -487,6 +491,194 @@ func (h *APIHandler) handleProxyNodes(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// staticRouteView 自定义静态路由 + 当前是否已成功下发到系统。
+type staticRouteView struct {
+	routing.StaticRoute
+	Applied bool `json:"applied"`
+}
+
+// handleStaticRoutes 静态路由管理：
+//   - GET：返回系统静态路由（只读）、自定义静态路由（含是否已生效）与 WAN 设备名参考
+//   - POST / PUT?name=原名称 / DELETE?name=名称：自定义静态路由增改删（持久化到 routing.toml 并立即下发）
+func (h *APIHandler) handleStaticRoutes(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+
+	if h.routingManager == nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"message": "路由管理器未初始化"})
+		return
+	}
+
+	switch r.Method {
+	case http.MethodGet:
+		h.handleGetStaticRoutes(w)
+	case http.MethodPost:
+		h.handleSaveStaticRoute(w, r, false)
+	case http.MethodPut:
+		h.handleSaveStaticRoute(w, r, true)
+	case http.MethodDelete:
+		h.handleDeleteStaticRoute(w, r)
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func (h *APIHandler) handleGetStaticRoutes(w http.ResponseWriter) {
+	cfg := h.routingManager.GetConfigCopy()
+	appliedKeys := make(map[string]bool)
+	for _, ar := range h.routingManager.AppliedStaticRoutes() {
+		appliedKeys[routing.StaticRouteKey(ar.Target, ar.Via, ar.Dev)] = true
+	}
+
+	custom := make([]staticRouteView, 0, len(cfg.StaticRoutes))
+	customKeys := make(map[string]bool, len(cfg.StaticRoutes))
+	for _, sr := range cfg.StaticRoutes {
+		key := routing.StaticRouteKey(sr.Target, sr.Via, sr.Dev)
+		customKeys[key] = true
+		custom = append(custom, staticRouteView{
+			StaticRoute: sr,
+			Applied:     sr.Enabled && appliedKeys[key],
+		})
+	}
+
+	allSystem := routing.ListSystemStaticRoutes()
+	system := make([]routing.SystemStaticRoute, 0, len(allSystem))
+	for _, sr := range allSystem {
+		// 本工具下发的自定义路由已在自定义列表展示，系统列表中不重复出现
+		if customKeys[routing.StaticRouteKey(sr.Target, sr.Via, sr.Dev)] {
+			continue
+		}
+		system = append(system, sr)
+	}
+
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"system":         system,
+		"custom":         custom,
+		"wan_interfaces": h.routingManager.WANInterfaces(),
+	})
+}
+
+func (h *APIHandler) handleSaveStaticRoute(w http.ResponseWriter, r *http.Request, update bool) {
+	var route routing.StaticRoute
+	if err := json.NewDecoder(r.Body).Decode(&route); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"message": "请求参数格式错误"})
+		return
+	}
+	if err := routing.NormalizeStaticRoute(&route); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"message": err.Error()})
+		return
+	}
+
+	cfg := h.routingManager.GetConfigCopy()
+	if cfg == nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"message": "路由配置未初始化"})
+		return
+	}
+
+	if update {
+		originalName := strings.TrimSpace(r.URL.Query().Get("name"))
+		if originalName == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]string{"message": "缺少原路由名称"})
+			return
+		}
+		idx := -1
+		for i, existing := range cfg.StaticRoutes {
+			if existing.Name == originalName {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			w.WriteHeader(http.StatusNotFound)
+			json.NewEncoder(w).Encode(map[string]string{"message": "静态路由不存在"})
+			return
+		}
+		for i, existing := range cfg.StaticRoutes {
+			if i != idx && existing.Name == route.Name {
+				w.WriteHeader(http.StatusBadRequest)
+				json.NewEncoder(w).Encode(map[string]string{"message": "同名静态路由已存在: " + route.Name})
+				return
+			}
+		}
+		cfg.StaticRoutes[idx] = route
+	} else {
+		for _, existing := range cfg.StaticRoutes {
+			if existing.Name == route.Name {
+				w.WriteHeader(http.StatusBadRequest)
+				json.NewEncoder(w).Encode(map[string]string{"message": "同名静态路由已存在: " + route.Name})
+				return
+			}
+		}
+		cfg.StaticRoutes = append(cfg.StaticRoutes, route)
+	}
+
+	if err := h.reloadAndSave(cfg); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"message": "保存静态路由失败: " + err.Error()})
+		return
+	}
+
+	applied := false
+	key := routing.StaticRouteKey(route.Target, route.Via, route.Dev)
+	for _, ar := range h.routingManager.AppliedStaticRoutes() {
+		if routing.StaticRouteKey(ar.Target, ar.Via, ar.Dev) == key {
+			applied = true
+			break
+		}
+	}
+	msg := "静态路由已添加"
+	if update {
+		msg = "静态路由已更新"
+	}
+	if route.Enabled && !applied {
+		msg += "（已保存，但下发到系统失败，请检查网关/出接口或查看日志）"
+	}
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"message": msg,
+		"route":   route,
+		"applied": applied,
+	})
+}
+
+func (h *APIHandler) handleDeleteStaticRoute(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimSpace(r.URL.Query().Get("name"))
+	if name == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"message": "路由名称不能为空"})
+		return
+	}
+	cfg := h.routingManager.GetConfigCopy()
+	if cfg == nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"message": "路由配置未初始化"})
+		return
+	}
+	idx := -1
+	for i, existing := range cfg.StaticRoutes {
+		if existing.Name == name {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		w.WriteHeader(http.StatusNotFound)
+		json.NewEncoder(w).Encode(map[string]string{"message": "静态路由不存在"})
+		return
+	}
+	cfg.StaticRoutes = append(cfg.StaticRoutes[:idx], cfg.StaticRoutes[idx+1:]...)
+	if err := h.reloadAndSave(cfg); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"message": "删除静态路由失败: " + err.Error()})
+		return
+	}
+	json.NewEncoder(w).Encode(map[string]string{"message": "静态路由已删除"})
+}
+
 // handleRoot 根路径返回 Web 管理界面
 func (h *APIHandler) handleRoot(w http.ResponseWriter, r *http.Request) {
 	// 只处理精确匹配的根路径
@@ -507,6 +699,8 @@ func (h *APIHandler) handleRoot(w http.ResponseWriter, r *http.Request) {
 				"/api/v1/wan",
 				"/api/v1/clients",
 				"/api/v1/routing",
+				"/api/v1/static-routes",
+				"/api/v1/openvpn",
 			},
 		})
 		return
@@ -573,13 +767,14 @@ func (h *APIHandler) handleRoutingHits(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	json.NewEncoder(w).Encode(map[string]interface{}{
-		"hits":  h.routingManager.ReadRuleHits(),
-		"time":  time.Now(),
+		"hits": h.routingManager.ReadRuleHits(),
+		"time": time.Now(),
 	})
 }
 
 // handleRouting 处理路由相关请求
-func (h *APIHandler) handleRouting(w http.ResponseWriter, r *http.Request) {	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+func (h *APIHandler) handleRouting(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 
 	switch r.Method {
@@ -918,8 +1113,8 @@ func (h *APIHandler) handlePostRouting(w http.ResponseWriter, r *http.Request) {
 
 	w.WriteHeader(http.StatusCreated)
 	json.NewEncoder(w).Encode(map[string]interface{}{
-		"message": "规则添加成功",
-		"rule":    rule,
+		"message":  "规则添加成功",
+		"rule":     rule,
 		"warnings": routing.CheckRuleConflicts(cfg.Rules),
 	})
 }
@@ -1220,20 +1415,21 @@ type WanSpeedItem struct {
 
 // WanStatusItem SSE wan_status 单条数据（状态变化时推送）
 type WanStatusItem struct {
-	Name      string                   `json:"name"`
-	Interface string                   `json:"interface"`
-	Connected bool                     `json:"connected"`
-	IPv4      string                   `json:"ipv4,omitempty"`
-	IPv6      string                   `json:"ipv6,omitempty"`
-	DNS       string                   `json:"dns,omitempty"`
-	ISP       *collector.ISPInfo       `json:"isp,omitempty"`
+	Name      string                    `json:"name"`
+	Interface string                    `json:"interface"`
+	Connected bool                      `json:"connected"`
+	IPv4      string                    `json:"ipv4,omitempty"`
+	IPv6      string                    `json:"ipv6,omitempty"`
+	DNS       string                    `json:"dns,omitempty"`
+	ISP       *collector.ISPInfo        `json:"isp,omitempty"`
 	Latencies []collector.LatencyResult `json:"latencies,omitempty"`
 }
 
 // handleEvents SSE 实时事件推送
 // 两个信道：
-//   wan_speed  — 每秒推送速度/流量/曲线数据
-//   wan_status — 仅在 WAN 连接状态变化时推送完整网络状态
+//
+//	wan_speed  — 每秒推送速度/流量/曲线数据
+//	wan_status — 仅在 WAN 连接状态变化时推送完整网络状态
 func (h *APIHandler) handleEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
