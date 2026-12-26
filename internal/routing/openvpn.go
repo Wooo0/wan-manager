@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Wooo0/wan-manager/internal/openvpn"
@@ -20,6 +21,10 @@ const (
 	vpnFWMark     = 0x4000
 	vpnFWMarkMask = "0x4000/0x4000"
 	vpnTableWait  = 2 * time.Second
+	// VPN 域名主动解析：不依赖 LAN DNS 查询经过 dnsmasq（路由器可能启用 AdGuardHome/ShellClash 等
+	// DNS 前端，或 dnsmasq 命中缓存不下发 ipset），由程序直接解析并写入 vpn_dst，并定期刷新 IP 变化。
+	vpnDomainResolveInterval = 60 * time.Second
+	vpnDomainResolveTimeout  = 2 * time.Second
 )
 
 // VPN 专用 ipset 集合名。
@@ -98,6 +103,7 @@ func (m *Manager) setupVPNRulesLocked(cfg openvpn.Config) {
 	m.vpnTable = cfg.Table
 	m.vpnAppliedDev = ""
 	m.vpnV6Blocked = false
+	m.vpnDomainLastResolve = time.Time{}
 
 	// 1. ipset 集合（重载时 flush 后重灌）
 	m.runCmd("ipset", "create", vpnSrcMacSet, "hash:mac", "-exist")
@@ -117,6 +123,8 @@ func (m *Manager) setupVPNRulesLocked(cfg openvpn.Config) {
 	for _, cidr := range dsts {
 		m.runCmd("ipset", "add", vpnDstSet, cidr, "-exist")
 	}
+	// 主动解析启用的域名规则并灌入 vpn_dst（域名解析结果可能随时变化，后续巡检会定期刷新）
+	m.refreshVPNDomainIPsLocked(cfg)
 
 	// 2. iptables mangle 自定义链（挂在 PREROUTING 链首，优先于 WAN_MANAGER）
 	m.runCmd("iptables", "-t", "mangle", "-N", vpnChain)
@@ -278,6 +286,106 @@ func hasEnabledVPNDomains(rules []openvpn.Rule) bool {
 	return false
 }
 
+// collectVPNDomains 汇总所有启用规则中的域名（去重、去空白）。
+func collectVPNDomains(rules []openvpn.Rule) []string {
+	seen := map[string]bool{}
+	var domains []string
+	for _, r := range rules {
+		if !r.Enabled {
+			continue
+		}
+		for _, d := range r.Domains {
+			d = strings.TrimSpace(d)
+			if d == "" || seen[d] {
+				continue
+			}
+			seen[d] = true
+			domains = append(domains, d)
+		}
+	}
+	return domains
+}
+
+// resolveVPNDomainIPv4s 并发解析域名列表，返回去重排序后的 IPv4 地址。
+func (m *Manager) resolveVPNDomainIPv4s(domains []string) []string {
+	var mu sync.Mutex
+	seen := map[string]bool{}
+	var out []string
+	var wg sync.WaitGroup
+	for _, d := range domains {
+		wg.Add(1)
+		go func(domain string) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), vpnDomainResolveTimeout)
+			defer cancel()
+			hosts, err := m.lookupHost(ctx, domain)
+			if err != nil {
+				log.Printf("OpenVPN 域名解析失败 %s: %v", domain, err)
+				return
+			}
+			for _, h := range hosts {
+				ip := net.ParseIP(strings.TrimSpace(h))
+				if ip == nil {
+					continue
+				}
+				v4 := ip.To4()
+				if v4 == nil {
+					continue
+				}
+				s := v4.String()
+				mu.Lock()
+				if !seen[s] {
+					seen[s] = true
+					out = append(out, s)
+				}
+				mu.Unlock()
+			}
+		}(d)
+	}
+	wg.Wait()
+	sort.Strings(out)
+	return out
+}
+
+// lookupHost 使用注入的解析器或系统解析器；Mock/测试模式未注入解析器时跳过真实 DNS。
+func (m *Manager) lookupHost(ctx context.Context, host string) ([]string, error) {
+	if m.vpnLookupHost != nil {
+		return m.vpnLookupHost(ctx, host)
+	}
+	if m.noSysTools {
+		return nil, nil
+	}
+	return net.DefaultResolver.LookupHost(ctx, host)
+}
+
+// refreshVPNDomainIPsLocked 主动解析启用的域名并写入 vpn_dst（按间隔节流）。
+// 不依赖 dnsmasq ipset 注入：LAN DNS 被 AdGuardHome/ShellClash 接管、或 dnsmasq 命中缓存时
+// 都不会触发 ipset，导致域名流量绕过 VPN。
+func (m *Manager) refreshVPNDomainIPsLocked(cfg openvpn.Config) {
+	if !m.vpnRulesActive || cfg.Mode == openvpn.ModeGlobal {
+		return
+	}
+	if m.vpnLookupHost == nil && m.noSysTools {
+		return
+	}
+	now := time.Now()
+	if !m.vpnDomainLastResolve.IsZero() && now.Sub(m.vpnDomainLastResolve) < vpnDomainResolveInterval {
+		return
+	}
+	domains := collectVPNDomains(cfg.Rules)
+	if len(domains) == 0 {
+		return
+	}
+	m.vpnDomainLastResolve = now
+	ips := m.resolveVPNDomainIPv4s(domains)
+	for _, ip := range ips {
+		m.runCmd("ipset", "add", vpnDstSet, ip, "-exist")
+	}
+	if len(ips) > 0 {
+		log.Printf("OpenVPN 域名分流: 主动解析 %d 个域名 -> %d 个 IP 写入 %s", len(domains), len(ips), vpnDstSet)
+	}
+}
+
 // collectVPNRuleEntries 汇总所有启用规则中的 MAC / 源 CIDR / 目标 CIDR（去重）。
 func collectVPNRuleEntries(rules []openvpn.Rule) (macs, srcs, dsts []string) {
 	macSeen := map[string]bool{}
@@ -337,6 +445,7 @@ func (m *Manager) cleanupVPNLocked() {
 	m.vpnRulesActive = false
 	m.vpnTable = 0
 	m.vpnLan = ""
+	m.vpnDomainLastResolve = time.Time{}
 }
 
 // removeVPNDevRulesLocked 删除绑定到当前 tun 设备的 NAT/转发与回程放行规则。
@@ -375,6 +484,8 @@ func (m *Manager) reconcileVPNLockedWithState(connected bool, dev string) {
 	}
 	cfg := m.config.OpenVPN
 	cfg.Normalize()
+	// 定期刷新域名解析 IP，跟踪 CDN/DNS 变化
+	m.refreshVPNDomainIPsLocked(cfg)
 	wantDev := ""
 	if connected {
 		wantDev = strings.TrimSpace(dev)

@@ -66,14 +66,16 @@ type Manager struct {
 	ispMappingRefresher func() map[string]string // 启动/重载时刷新 ISP 映射的回调
 	appliedStaticRoutes []StaticRoute            // 已下发成功的自定义静态路由（供清理与状态展示）
 
-	vpn            *openvpn.Manager // OpenVPN 客户端插件进程管理
-	vpnRulesActive bool             // VPN 分流规则（ipset/iptables/ip rule）是否已下发
-	vpnAppliedDev  string           // 已配置路由/NAT 的 VPN tun 设备名
-	vpnTable       int              // 当前 VPN 路由表编号
-	vpnLan         string           // 当前 VPN 规则绑定的 LAN 接口
-	vpnPinIP       string           // 已固定的 OpenVPN 服务端 /32 路由地址
-	vpnV6Blocked   bool             // 是否已下发 IPv6 防泄漏丢弃规则
-	vpnWatchStop   chan struct{}    // VPN 连接状态巡检协程停止信号
+	vpn                  *openvpn.Manager                                         // OpenVPN 客户端插件进程管理
+	vpnRulesActive       bool                                                     // VPN 分流规则（ipset/iptables/ip rule）是否已下发
+	vpnAppliedDev        string                                                   // 已配置路由/NAT 的 VPN tun 设备名
+	vpnTable             int                                                      // 当前 VPN 路由表编号
+	vpnLan               string                                                   // 当前 VPN 规则绑定的 LAN 接口
+	vpnPinIP             string                                                   // 已固定的 OpenVPN 服务端 /32 路由地址
+	vpnV6Blocked         bool                                                     // 是否已下发 IPv6 防泄漏丢弃规则
+	vpnWatchStop         chan struct{}                                            // VPN 连接状态巡检协程停止信号
+	vpnDomainLastResolve time.Time                                                // 上次主动解析 VPN 域名的时间
+	vpnLookupHost        func(ctx context.Context, host string) ([]string, error) // 域名解析函数（默认系统解析，测试可注入）
 
 	proxyStop     chan struct{}    // 停止代理节点定时同步的信号
 	proxyStopMu   sync.Mutex       // 保护 proxyStop 的启停

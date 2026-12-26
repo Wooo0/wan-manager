@@ -1,10 +1,12 @@
 package routing
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Wooo0/wan-manager/internal/openvpn"
 )
@@ -250,6 +252,65 @@ func TestOpenVPNDomainOnlyRuleMarksDstSet(t *testing.T) {
 	m2.mu.Unlock()
 	if strings.Contains(cmds2, want) {
 		t.Errorf("禁用的域名规则不应下发 MARK 规则:\n%s", cmds2)
+	}
+}
+
+func TestOpenVPNActiveDomainResolutionAddsIPs(t *testing.T) {
+	vpnCfg := openvpn.DefaultConfig()
+	vpnCfg.Enabled = true
+	vpnCfg.Mode = openvpn.ModeSplit
+	vpnCfg.Rules = []openvpn.Rule{
+		{Name: "dify", Enabled: true, Domains: []string{"dify.cddyjy.com", "dify.cddyjy.com"}},
+		{Name: "off", Enabled: false, Domains: []string{"off.example"}},
+	}
+	m := buildVPNTestManager(t, vpnCfg)
+	var queried []string
+	resolvedIP := "221.237.111.43"
+	m.vpnLookupHost = func(_ context.Context, host string) ([]string, error) {
+		queried = append(queried, host)
+		return []string{resolvedIP, "2001:db8::1"}, nil
+	}
+	m.mu.Lock()
+	m.applyVPNLocked()
+	cmds := joinedCmds(m)
+	m.mu.Unlock()
+
+	if len(queried) != 1 || queried[0] != "dify.cddyjy.com" {
+		t.Fatalf("应只主动解析启用规则中的域名一次（去重、跳过禁用），实际查询: %v", queried)
+	}
+	if !strings.Contains(cmds, "ipset add vpn_dst 221.237.111.43 -exist") {
+		t.Errorf("主动解析的 IPv4 未写入 vpn_dst:\n%s", cmds)
+	}
+	if strings.Contains(cmds, "2001:db8::1") {
+		t.Errorf("IPv6 地址不应写入 IPv4 vpn_dst:\n%s", cmds)
+	}
+
+	// 间隔内巡检不应重复解析
+	m.mu.Lock()
+	m.reconcileVPNLockedWithState(false, "")
+	m.mu.Unlock()
+	if len(queried) != 1 {
+		t.Errorf("解析间隔内不应重复解析，实际查询次数: %d", len(queried))
+	}
+
+	// 到期后刷新可拿到新 IP
+	resolvedIP = "221.237.111.44"
+	m.mu.Lock()
+	m.reconcileVPNLockedWithState(false, "")
+	m.mu.Unlock()
+	if len(queried) != 1 {
+		t.Fatalf("未到刷新间隔不应解析")
+	}
+	m.mu.Lock()
+	m.vpnDomainLastResolve = time.Time{}
+	m.reconcileVPNLockedWithState(false, "")
+	cmds = joinedCmds(m)
+	m.mu.Unlock()
+	if len(queried) != 2 {
+		t.Errorf("到期后应重新解析，实际查询次数: %d", len(queried))
+	}
+	if !strings.Contains(cmds, "ipset add vpn_dst 221.237.111.44 -exist") {
+		t.Errorf("刷新后的新 IP 未写入 vpn_dst:\n%s", cmds)
 	}
 }
 
