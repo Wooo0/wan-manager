@@ -80,19 +80,20 @@ get_latest_version() {
 }
 
 download_file() {
-    url="$1"
-    output="$2"
+    # 使用 _dl_ 前缀避免污染调用方变量（sh 函数变量默认全局）
+    _dl_url="$1"
+    _dl_output="$2"
     if command -v curl >/dev/null 2>&1; then
         # -f：HTTP 4xx/5xx 视为失败，避免把错误页面当作正常文件保存
-        curl -fsSL --connect-timeout 5 --max-time 120 -o "$output" "$url" 2>&1
+        curl -fsSL --connect-timeout 5 --max-time 120 -o "$_dl_output" "$_dl_url" 2>&1
     elif command -v wget >/dev/null 2>&1; then
-        wget -q --timeout=5 -T 120 -O "$output" "$url" 2>&1
+        wget -q --timeout=5 -T 120 -O "$_dl_output" "$_dl_url" 2>&1
     else
         return 1
     fi
-    ret=$?
-    if [ "$ret" -ne 0 ] || [ ! -s "$output" ]; then
-        rm -f "$output" 2>/dev/null
+    _dl_ret=$?
+    if [ "$_dl_ret" -ne 0 ] || [ ! -s "$_dl_output" ]; then
+        rm -f "$_dl_output" 2>/dev/null
         return 1
     fi
     return 0
@@ -106,19 +107,19 @@ is_script_file() {
 
 # 下载 Release 资产（自动多镜像重试，适合国内网络）
 download_release_file() {
-    url="$1"
-    output="$2"
-    timeout="${3:-120}"
+    _rel_url="$1"
+    _rel_output="$2"
+    _rel_timeout="${3:-120}"
 
-    if download_file "$url" "$output"; then
+    if download_file "$_rel_url" "$_rel_output"; then
         return 0
     fi
 
-    # 直连失败，逐个尝试加速镜像
-    for mirror in "https://ghfast.top" "https://ghproxy.net" "https://ghproxy.com"; do
-        mirror_url="${mirror}/${url#https://}"
-        echo -e "  ${YELLOW}直连失败，尝试镜像: ${mirror}${NC}"
-        if download_file "$mirror_url" "$output"; then
+    # 直连失败，逐个尝试加速镜像（镜像格式：<镜像前缀>/<完整原始 URL>）
+    for _rel_mirror in "https://gh-proxy.com" "https://ghproxy.net" "https://ghfast.top" "https://ghproxy.com"; do
+        _rel_mirror_url="${_rel_mirror}/${_rel_url}"
+        echo -e "  ${YELLOW}直连失败，尝试镜像: ${_rel_mirror}${NC}"
+        if download_file "$_rel_mirror_url" "$_rel_output" "$_rel_timeout"; then
             echo -e "  ${GREEN}✓ 镜像下载成功${NC}"
             return 0
         fi

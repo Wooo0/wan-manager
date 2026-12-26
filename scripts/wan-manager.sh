@@ -36,7 +36,7 @@ GITHUB_REPO="Wooo0/wan-manager"
 GITHUB_API="https://api.github.com/repos/${GITHUB_REPO}/releases/latest"
 GITHUB_RAW="https://raw.githubusercontent.com/${GITHUB_REPO}/main"
 # GitHub 镜像（国内访问更快）
-GITHUB_MIRROR="https://ghfast.top/https://raw.githubusercontent.com/${GITHUB_REPO}/main"
+GITHUB_MIRROR="https://gh-proxy.com/https://raw.githubusercontent.com/${GITHUB_REPO}/main"
 
 # 颜色定义
 RED='\033[0;31m'
@@ -127,34 +127,35 @@ get_latest_version() {
 }
 
 download_file() {
-    url="$1"
-    output="$2"
-    timeout="${3:-15}"  # 默认 15 秒超时
-    show_progress="${4:-true}"  # 默认显示进度
-    
+    # 使用 _dl_ 前缀避免污染调用方的 url/output/timeout 等变量（sh 函数变量默认全局）
+    _dl_url="$1"
+    _dl_output="$2"
+    _dl_timeout="${3:-15}"        # 默认 15 秒超时
+    _dl_show_progress="${4:-true}" # 默认显示进度
+
     if command -v curl >/dev/null 2>&1; then
         # -f：HTTP 4xx/5xx 视为失败，避免把错误页面当作正常文件保存
         # 进度条与错误信息都输出到 stderr，必须 2>&1 让用户可见
-        if [ "$show_progress" = "true" ]; then
-            curl -fL --progress-bar --connect-timeout 5 --max-time "$timeout" -o "$output" "$url" 2>&1
+        if [ "$_dl_show_progress" = "true" ]; then
+            curl -fL --progress-bar --connect-timeout 5 --max-time "$_dl_timeout" -o "$_dl_output" "$_dl_url" 2>&1
         else
-            curl -fsSL --connect-timeout 5 --max-time "$timeout" -o "$output" "$url" 2>&1
+            curl -fsSL --connect-timeout 5 --max-time "$_dl_timeout" -o "$_dl_output" "$_dl_url" 2>&1
         fi
-        ret=$?
+        _dl_ret=$?
     elif command -v wget >/dev/null 2>&1; then
-        if [ "$show_progress" = "true" ]; then
-            wget --show-progress --timeout=5 -T "$timeout" -O "$output" "$url" 2>&1
+        if [ "$_dl_show_progress" = "true" ]; then
+            wget --show-progress --timeout=5 -T "$_dl_timeout" -O "$_dl_output" "$_dl_url" 2>&1
         else
-            wget -q --timeout=5 -T "$timeout" -O "$output" "$url" 2>&1
+            wget -q --timeout=5 -T "$_dl_timeout" -O "$_dl_output" "$_dl_url" 2>&1
         fi
-        ret=$?
+        _dl_ret=$?
     else
         echo -e "  ${RED}✗ 未找到 curl 或 wget，无法下载${NC}"
         return 1
     fi
-    if [ "$ret" -ne 0 ] || [ ! -s "$output" ]; then
-        echo -e "  ${RED}✗ 下载失败（退出码: $ret）：$url${NC}"
-        rm -f "$output" 2>/dev/null
+    if [ "$_dl_ret" -ne 0 ] || [ ! -s "$_dl_output" ]; then
+        echo -e "  ${RED}✗ 下载失败（退出码: $_dl_ret）：$_dl_url${NC}"
+        rm -f "$_dl_output" 2>/dev/null
         return 1
     fi
     return 0
@@ -168,21 +169,21 @@ is_script_file() {
 
 # 下载 Release 资产（自动多镜像重试，适合国内网络）
 download_release_file() {
-    url="$1"
-    output="$2"
-    timeout="${3:-120}"  # release 二进制较大，默认 120 秒
+    _rel_url="$1"
+    _rel_output="$2"
+    _rel_timeout="${3:-120}"  # release 二进制较大，默认 120 秒
 
     echo -e "  ${CYAN}尝试直连 GitHub...${NC}"
-    if download_file "$url" "$output" "$timeout"; then
+    if download_file "$_rel_url" "$_rel_output" "$_rel_timeout"; then
         return 0
     fi
 
-    # 直连失败，逐个尝试加速镜像（ghfast.top / ghproxy.net / ghproxy.com）
-    for mirror in "https://ghfast.top" "https://ghproxy.net" "https://ghproxy.com"; do
-        mirror_url="${mirror}/${url#https://}"
+    # 直连失败，逐个尝试加速镜像（镜像格式：<镜像前缀>/<完整原始 URL>）
+    for _rel_mirror in "https://gh-proxy.com" "https://ghproxy.net" "https://ghfast.top" "https://ghproxy.com"; do
+        _rel_mirror_url="${_rel_mirror}/${_rel_url}"
         echo ""
-        echo -e "  ${YELLOW}直连失败，尝试镜像: ${mirror}${NC}"
-        if download_file "$mirror_url" "$output" "$timeout"; then
+        echo -e "  ${YELLOW}直连失败，尝试镜像: ${_rel_mirror}${NC}"
+        if download_file "$_rel_mirror_url" "$_rel_output" "$_rel_timeout"; then
             echo -e "  ${GREEN}✓ 镜像下载成功${NC}"
             return 0
         fi
@@ -968,6 +969,7 @@ update_service() {
     for s_url in \
         "${GITHUB_MIRROR}/scripts/wan-manager.sh" \
         "https://ghproxy.net/https://raw.githubusercontent.com/${GITHUB_REPO}/main/scripts/wan-manager.sh" \
+        "https://ghfast.top/https://raw.githubusercontent.com/${GITHUB_REPO}/main/scripts/wan-manager.sh" \
         "${GITHUB_RAW}/scripts/wan-manager.sh"; do
         if download_file "$s_url" "${INSTALL_DIR}/wan-manager.sh.new" 8 && is_script_file "${INSTALL_DIR}/wan-manager.sh.new"; then
             script_updated=true
