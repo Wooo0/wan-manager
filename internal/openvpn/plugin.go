@@ -18,10 +18,6 @@ import (
 )
 
 const (
-	// PluginAssetName 插件发布资产名（由 .github/workflows/release.yml 交叉编译生成，与主线二进制分开分发）
-	PluginAssetName = "openvpn-linux-arm64-musl.tar.gz"
-	// GitHubRepo 发布仓库
-	GitHubRepo = "Wooo0/wan-manager"
 	// openwrtArch 下载的 OpenWrt 软件源包架构（aarch64_cortex-a53 为 armv8-a 基线，兼容 aarch64_cortex-a73_neon-vfpv4）
 	openwrtArch = "aarch64_cortex-a53"
 	// maxPluginDownload 插件压缩包/软件包最大下载大小
@@ -89,33 +85,15 @@ type pluginURLPair struct {
 	sha string
 }
 
-// pluginURLPairs 返回按优先级排列的 GitHub Release 下载地址（直连 GitHub Release，再尝试国内加速镜像）。
-// 用户可通过 [openvpn] download_url 指定自定义地址（同时尝试 <url>.sha256 校验）。
+// pluginURLPairs 返回自定义插件下载地址（[openvpn] download_url，需配套 <url>.sha256 校验文件）；
+// 未配置时返回空，安装时使用 OpenWrt 官方软件源。
 func pluginURLPairs(cfg Config) []pluginURLPair {
-	if u := strings.TrimSpace(cfg.DownloadURL); u != "" {
-		return []pluginURLPair{{tar: u, sha: u + ".sha256"}}
+	u := strings.TrimSpace(cfg.DownloadURL)
+	if u == "" {
+		return nil
 	}
-	raw := "github.com/" + GitHubRepo + "/releases/latest/download/"
-	var pairs []pluginURLPair
-	add := func(base string) {
-		pairs = append(pairs, pluginURLPair{
-			tar: base + PluginAssetName,
-			sha: base + PluginAssetName + ".sha256",
-		})
-	}
-	add("https://" + raw)
-	for _, mirror := range []string{"https://ghfast.top/", "https://ghproxy.net/", "https://ghproxy.com/"} {
-		add(mirror + "https://" + raw)
-	}
-	// 兼容 scripts/install.sh 中使用的镜像拼接形式
-	for _, mirror := range []string{"https://ghfast.top/", "https://ghproxy.net/", "https://ghproxy.com/"} {
-		add(mirror + raw)
-	}
-	return pairs
+	return []pluginURLPair{{tar: u, sha: u + ".sha256"}}
 }
-
-// releaseURLPairs 返回 Release 资产下载地址（默认 pluginURLPairs；测试可替换以避免访问外网）。
-var releaseURLPairs = pluginURLPairs
 
 // defaultHTTPClient 插件下载使用的 HTTP 客户端。
 func defaultHTTPClient() *http.Client {
@@ -124,10 +102,9 @@ func defaultHTTPClient() *http.Client {
 
 // InstallPlugin 下载、校验并安装 OpenVPN 可执行文件到 cfg.BinaryPathResolved()。
 // 下载顺序：
-//  1. 自定义 download_url（若配置）：只使用该地址（按 Release 资产处理，需 <url>.sha256 校验）；
-//  2. OpenWrt 官方软件源（及镜像）的 openvpn-openssl + liblzo2 .ipk：免自行编译，
-//     解出 openvpn 到 <data_dir>/bin/openvpn，liblzo2.so.2 到 <data_dir>/lib/；
-//  3. GitHub Release 的静态交叉编译插件 openvpn-linux-arm64-musl.tar.gz（回退）。
+//  1. 配置了 download_url：只使用该地址（按 tar.gz 插件资产处理，需 <url>.sha256 校验）；
+//  2. 否则从 OpenWrt 官方软件源（及镜像）下载 openvpn-openssl + liblzo2 的 .ipk：免自行编译，
+//     解出 openvpn 到 <data_dir>/bin/openvpn，liblzo2.so.2 到 <data_dir>/lib/。
 //
 // 所有来源都必须通过 sha256 校验。
 func InstallPlugin(ctx context.Context, cfg Config, progress func(string)) (string, error) {
@@ -143,34 +120,20 @@ func InstallPlugin(ctx context.Context, cfg Config, progress func(string)) (stri
 
 	client := defaultHTTPClient()
 	var errs []string
-	var lastErr error
-
+	var err error
 	if strings.TrimSpace(cfg.DownloadURL) != "" {
-		if err := installFromRelease(ctx, cfg, client, dst, progress, &errs); err != nil {
-			lastErr = err
-		} else {
-			return dst, nil
-		}
+		err = installFromRelease(ctx, cfg, client, dst, progress, &errs)
 	} else {
-		// 优先 OpenWrt 软件源在线安装包
-		if err := installFromOpenWrt(ctx, cfg, client, progress, &errs); err != nil {
-			lastErr = err
-		} else {
-			return dst, nil
-		}
-		// 软件源不可用时回退到自编译的 Release 静态资产
-		if err := installFromRelease(ctx, cfg, client, dst, progress, &errs); err != nil {
-			lastErr = err
-		} else {
-			return dst, nil
-		}
+		err = installFromOpenWrt(ctx, cfg, client, progress, &errs)
 	}
-
+	if err == nil {
+		return dst, nil
+	}
 	if len(errs) > 0 {
 		return "", fmt.Errorf("下载 OpenVPN 插件失败：%s", strings.Join(errs, "; "))
 	}
-	if lastErr != nil {
-		return "", lastErr
+	if err != nil {
+		return "", err
 	}
 	return "", fmt.Errorf("没有可用的插件下载地址")
 }
@@ -233,15 +196,12 @@ func installFromOpenWrt(ctx context.Context, cfg Config, client *http.Client, pr
 	return lastErr
 }
 
-// installFromRelease 从 GitHub Release（或自定义 download_url）下载 tar.gz 静态插件，
-// 通过对应 .sha256 文件校验后解压 openvpn 可执行文件到 dst。
+// installFromRelease 从自定义 download_url 下载 tar.gz 插件，通过对应 .sha256 文件校验后
+// 解压 openvpn 可执行文件到 dst。
 func installFromRelease(ctx context.Context, cfg Config, client *http.Client, dst string, progress func(string), errs *[]string) error {
-	sourceLabel := "GitHub Release 静态编译版"
-	if strings.TrimSpace(cfg.DownloadURL) != "" {
-		sourceLabel = "自定义下载地址"
-	}
+	sourceLabel := "自定义下载地址"
 	var lastErr error
-	for _, pair := range releaseURLPairs(cfg) {
+	for _, pair := range pluginURLPairs(cfg) {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -284,7 +244,7 @@ func installFromRelease(ctx context.Context, cfg Config, client *http.Client, ds
 		return nil
 	}
 	if lastErr == nil {
-		lastErr = fmt.Errorf("没有可用的 Release 下载地址")
+		lastErr = fmt.Errorf("没有可用的下载地址")
 	}
 	return lastErr
 }
@@ -471,7 +431,7 @@ func extractOpenWrtPackages(pkgs [][]byte, dstBin, dstLibDir string) error {
 	return nil
 }
 
-// extractOpenVPNBinary 从 tar.gz（Release 资产）中提取名为 openvpn 的可执行文件并原子写入 dst。
+// extractOpenVPNBinary 从自定义下载的 tar.gz 插件包中提取名为 openvpn 的可执行文件并原子写入 dst。
 // 仅接受 ELF 文件，防止误装脚本/损坏文件。
 func extractOpenVPNBinary(archive []byte, dst string) error {
 	gz, err := gzip.NewReader(bytes.NewReader(archive))

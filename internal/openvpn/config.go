@@ -1,7 +1,7 @@
 // Package openvpn 实现可选的 OpenVPN 客户端插件：
 //   - 配置模型与默认值（保存于 routing.toml 的 [openvpn] 段）
 //   - .ovpn 配置解析、脱敏（私钥/预共享密钥不会通过 API 返回）与运行时配置生成
-//   - OpenVPN 可执行文件插件下载（优先 OpenWrt 官方软件源 .ipk，失败回退 GitHub Release 资产，sha256 校验）
+//   - OpenVPN 可执行文件插件下载（OpenWrt 官方软件源 .ipk，或自定义 download_url，sha256 校验）
 //   - OpenVPN 进程生命周期管理（启动/停止/自动重连/日志采集/连接状态）
 package openvpn
 
@@ -56,7 +56,7 @@ type Config struct {
 	Table        int    `toml:"table" json:"table"`                 // VPN 路由表编号（默认 102）
 	DataDir      string `toml:"data_dir" json:"data_dir"`           // 插件数据目录（默认 <可执行文件目录>/openvpn）
 	BinaryPath   string `toml:"binary_path" json:"binary_path"`     // openvpn 可执行文件（默认 <data_dir>/bin/openvpn）
-	DownloadURL  string `toml:"download_url" json:"download_url"`   // 自定义插件下载地址（留空时优先 OpenWrt 软件源 .ipk，失败回退 GitHub Release 静态资产）
+	DownloadURL  string `toml:"download_url" json:"download_url"`   // 自定义插件下载地址（留空时使用 OpenWrt 软件源 .ipk；自定义需配套 <url>.sha256）
 	Rules        []Rule `toml:"rules" json:"rules"`                 // 分流规则（split 模式生效）
 }
 

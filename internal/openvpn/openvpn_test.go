@@ -265,7 +265,7 @@ func TestInstallPluginFromHTTP(t *testing.T) {
 	fakeELF := append([]byte{0x7f, 'E', 'L', 'F'}, []byte("fake-openvpn-binary")...)
 	archive := buildTestTarball(t, fakeELF)
 	sum := sha256.Sum256(archive)
-	shaText := hex.EncodeToString(sum[:]) + "  " + PluginAssetName + "\n"
+	shaText := hex.EncodeToString(sum[:]) + "  pkg.tar.gz\n"
 
 	badSum := strings.Repeat("0", 64) + "  bad\n"
 	serve := func(sha string) *httptest.Server {
@@ -485,52 +485,6 @@ func TestInstallPluginFromOpenWrt(t *testing.T) {
 	}
 }
 
-func TestInstallPluginOpenWrtFallbackToRelease(t *testing.T) {
-	fakeELF := append([]byte{0x7f, 'E', 'L', 'F'}, []byte("fake-openvpn-release")...)
-	archive := buildTestTarball(t, fakeELF)
-	shaText := sha256Hex(archive) + "  " + PluginAssetName + "\n"
-	mux := http.NewServeMux()
-	mux.HandleFunc("/pkg.tar.gz", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(archive) })
-	mux.HandleFunc("/pkg.tar.gz.sha256", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(shaText)) })
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-
-	// OpenWrt 源全部 404，模拟官方源/镜像不可用
-	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.NotFound(w, r)
-	}))
-	defer dead.Close()
-
-	oldBundles, oldMirrors, oldPairs := openwrtBundles, openwrtMirrors, releaseURLPairs
-	defer func() {
-		openwrtBundles, openwrtMirrors, releaseURLPairs = oldBundles, oldMirrors, oldPairs
-	}()
-	openwrtBundles = []openwrtBundle{{
-		Release:  "22.03.7",
-		Version:  "不可用源",
-		Packages: []openwrtPackage{{Feed: "packages", File: "openvpn.ipk", SHA256: strings.Repeat("0", 64)}},
-	}}
-	openwrtMirrors = []string{dead.URL}
-	releaseURLPairs = func(Config) []pluginURLPair {
-		return []pluginURLPair{{tar: srv.URL + "/pkg.tar.gz", sha: srv.URL + "/pkg.tar.gz.sha256"}}
-	}
-
-	dir := t.TempDir()
-	cfg := DefaultConfig()
-	cfg.DataDir = dir
-	path, err := InstallPlugin(context.Background(), cfg, nil)
-	if err != nil {
-		t.Fatalf("回退 Release 安装失败: %v", err)
-	}
-	got, err := os.ReadFile(path)
-	if err != nil || !bytes.Equal(got, fakeELF) {
-		t.Errorf("回退安装的二进制不符: err=%v", err)
-	}
-	if src := PluginSource(cfg); src != "GitHub Release 静态编译版" {
-		t.Errorf("回退来源标记错误: %q", src)
-	}
-}
-
 func TestInstallPluginOpenWrtRejectsBadSHA(t *testing.T) {
 	fakeELF := append([]byte{0x7f, 'E', 'L', 'F'}, []byte("fake-openvpn-tampered")...)
 	ovpnIPK := buildTestOpenVPNIPK(t, fakeELF)
@@ -539,17 +493,14 @@ func TestInstallPluginOpenWrtRejectsBadSHA(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
-	oldBundles, oldMirrors, oldPairs := openwrtBundles, openwrtMirrors, releaseURLPairs
-	defer func() {
-		openwrtBundles, openwrtMirrors, releaseURLPairs = oldBundles, oldMirrors, oldPairs
-	}()
+	oldBundles, oldMirrors := openwrtBundles, openwrtMirrors
+	defer func() { openwrtBundles, openwrtMirrors = oldBundles, oldMirrors }()
 	openwrtBundles = []openwrtBundle{{
 		Release:  "22.03.7",
 		Version:  "校验失败源",
 		Packages: []openwrtPackage{{Feed: "packages", File: "openvpn.ipk", SHA256: strings.Repeat("1", 64)}},
 	}}
 	openwrtMirrors = []string{srv.URL}
-	releaseURLPairs = func(Config) []pluginURLPair { return nil }
 
 	dir := t.TempDir()
 	cfg := DefaultConfig()
@@ -599,23 +550,16 @@ func TestPluginEnvAndURLLists(t *testing.T) {
 
 func TestPluginURLPairs(t *testing.T) {
 	cfg := DefaultConfig()
-	pairs := pluginURLPairs(cfg)
-	if len(pairs) == 0 {
-		t.Fatalf("默认下载地址为空")
-	}
-	if !strings.HasPrefix(pairs[0].tar, "https://github.com/") || !strings.HasSuffix(pairs[0].tar, "/"+PluginAssetName) {
-		t.Errorf("首个地址应为 GitHub Release 直连: %s", pairs[0].tar)
-	}
-	if pairs[0].sha != pairs[0].tar+".sha256" {
-		t.Errorf("校验文件地址不匹配: %s", pairs[0].sha)
-	}
-	if len(pairs) < 2 {
-		t.Errorf("应包含镜像回退地址")
+	if pairs := pluginURLPairs(cfg); len(pairs) != 0 {
+		t.Errorf("未配置 download_url 时不应有 Release 地址: %+v", pairs)
 	}
 	cfg.DownloadURL = "https://example.com/custom.tar.gz"
 	custom := pluginURLPairs(cfg)
 	if len(custom) != 1 || custom[0].tar != cfg.DownloadURL {
 		t.Errorf("自定义地址未生效: %+v", custom)
+	}
+	if custom[0].sha != cfg.DownloadURL+".sha256" {
+		t.Errorf("校验文件地址不匹配: %s", custom[0].sha)
 	}
 }
 

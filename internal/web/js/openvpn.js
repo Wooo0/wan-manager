@@ -86,7 +86,7 @@ function renderOVPNStatus() {
             installEl.innerHTML = `<span style="color: var(--success);">插件已安装</span>${src}`;
             if (installBtn) installBtn.textContent = '重新安装插件';
         } else {
-            installEl.innerHTML = '<span style="color: #ef5350;">插件未安装</span>（点击右侧按钮从 OpenWrt 软件源下载，失败自动回退 Release 静态版）';
+            installEl.innerHTML = '<span style="color: #ef5350;">插件未安装</span>（点击右侧按钮从 OpenWrt 官方软件源下载）';
             if (installBtn) installBtn.textContent = '安装插件';
         }
     }

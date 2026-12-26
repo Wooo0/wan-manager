@@ -59,7 +59,7 @@ func (m *Manager) applyVPNLocked() {
 		return
 	}
 
-	// 插件按需从远端下载（优先 OpenWrt 软件源 .ipk，失败回退 Release 静态编译资产）：
+	// 插件按需从远端下载（OpenWrt 官方软件源 .ipk，或自定义 download_url）：
 	// 安装完成后由 OpenVPNInstall 重新进入本流程启动进程并下发分流规则。
 	if !openvpn.BinaryInstalled(cfg) {
 		if m.vpn.IsInstalling() {

@@ -284,7 +284,7 @@
                     <span id="ovpnTopStatus" style="font-size: 12px; color: var(--text-muted);"></span>
                 </div>
                 <div style="font-size: 12px; color: var(--text-muted); line-height: 1.7; margin-bottom: 14px;">
-                    OpenVPN 以可选插件形式提供：主程序默认不包含 OpenVPN 二进制；首次启用时会自动下载并校验安装（优先从 OpenWrt 官方软件源下载 openvpn-openssl 与 liblzo2 安装包，失败时回退到 Release 静态编译版），也可手动点击「安装插件」。<br>
+                    OpenVPN 以可选插件形式提供：主程序默认不包含 OpenVPN 二进制；首次启用时会自动从 OpenWrt 官方软件源下载并校验安装（openvpn-openssl 与 liblzo2 安装包），也可手动点击「安装插件」；如需自定义下载地址可配置 download_url。<br>
                     插件数据目录固定在可执行文件同级的 <code>openvpn/</code> 目录（路由器上即 USB 安装目录内）；.ovpn 与账号密码仅保存在该目录（0600），接口不会回显私钥内容。
                 </div>
 
