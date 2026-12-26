@@ -83,13 +83,25 @@ download_file() {
     url="$1"
     output="$2"
     if command -v curl >/dev/null 2>&1; then
-        curl -sSL --connect-timeout 5 --max-time 120 -o "$output" "$url" 2>&1
+        # -f：HTTP 4xx/5xx 视为失败，避免把错误页面当作正常文件保存
+        curl -fsSL --connect-timeout 5 --max-time 120 -o "$output" "$url" 2>&1
     elif command -v wget >/dev/null 2>&1; then
         wget -q --timeout=5 -T 120 -O "$output" "$url" 2>&1
     else
         return 1
     fi
-    return $?
+    ret=$?
+    if [ "$ret" -ne 0 ] || [ ! -s "$output" ]; then
+        rm -f "$output" 2>/dev/null
+        return 1
+    fi
+    return 0
+}
+
+# 校验下载到的文件是 shell 脚本（首行 shebang），避免 HTTP 错误页当作脚本安装
+is_script_file() {
+    [ -s "$1" ] || return 1
+    head -n 1 "$1" 2>/dev/null | grep -q '^#!.*sh'
 }
 
 # 下载 Release 资产（自动多镜像重试，适合国内网络）
@@ -325,23 +337,25 @@ echo -e "  ${GREEN}✓${NC} 配置目录: ${CONFIG_DIR}"
 
 # 下载默认配置
 if [ ! -f "${CONFIG_DIR}/config.toml" ]; then
-    if download_file "${GITHUB_RAW}/deploy/config.toml.example" "${CONFIG_DIR}/config.toml"; then
+    if download_file "${GITHUB_RAW}/deploy/config.toml.example" "${CONFIG_DIR}/config.toml" && grep -q '^\[server\]' "${CONFIG_DIR}/config.toml"; then
         echo -e "  ${GREEN}✓${NC} 默认配置: ${CONFIG_DIR}/config.toml"
     else
+        rm -f "${CONFIG_DIR}/config.toml" 2>/dev/null
         echo -e "  ${YELLOW}⚠${NC} 默认配置下载失败，请稍后手动创建"
     fi
 else
     echo -e "  ${YELLOW}⚠${NC} 配置文件已存在，跳过 (${CONFIG_DIR}/config.toml)"
 fi
 
-# 下载启动脚本
-if download_file "${GITHUB_RAW}/deploy/S99wan-manager" "${INIT_DIR}/S99wan-manager"; then
-    chmod +x "${INIT_DIR}/S99wan-manager"
+# 下载启动脚本（先写临时文件并校验为 shell 脚本，再替换正式文件）
+if download_file "${GITHUB_RAW}/deploy/S99wan-manager" "${INIT_DIR}/S99wan-manager.new" && is_script_file "${INIT_DIR}/S99wan-manager.new"; then
+    chmod +x "${INIT_DIR}/S99wan-manager.new"
     # 替换启动脚本中的默认路径
-    sed -i "s|/usr/bin/wan-manager|${INSTALL_DIR}/${BINARY_NAME}|g" "${INIT_DIR}/S99wan-manager" 2>/dev/null
-    sed -i "s|/etc/wan-manager/config.toml|${CONFIG_DIR}/config.toml|g" "${INIT_DIR}/S99wan-manager" 2>/dev/null
-    sed -i "s|/var/run/wan-manager.pid|${INSTALL_DIR}/wan-manager.pid|g" "${INIT_DIR}/S99wan-manager" 2>/dev/null
-    sed -i "s|/var/log/wan-manager.log|${INSTALL_DIR}/wan-manager.log|g" "${INIT_DIR}/S99wan-manager" 2>/dev/null
+    sed -i "s|/usr/bin/wan-manager|${INSTALL_DIR}/${BINARY_NAME}|g" "${INIT_DIR}/S99wan-manager.new" 2>/dev/null
+    sed -i "s|/etc/wan-manager/config.toml|${CONFIG_DIR}/config.toml|g" "${INIT_DIR}/S99wan-manager.new" 2>/dev/null
+    sed -i "s|/var/run/wan-manager.pid|${INSTALL_DIR}/wan-manager.pid|g" "${INIT_DIR}/S99wan-manager.new" 2>/dev/null
+    sed -i "s|/var/log/wan-manager.log|${INSTALL_DIR}/wan-manager.log|g" "${INIT_DIR}/S99wan-manager.new" 2>/dev/null
+    mv -f "${INIT_DIR}/S99wan-manager.new" "${INIT_DIR}/S99wan-manager"
     echo -e "  ${GREEN}✓${NC} 启动脚本: ${INIT_DIR}/S99wan-manager"
 
     # 设置开机自启
@@ -350,18 +364,21 @@ if download_file "${GITHUB_RAW}/deploy/S99wan-manager" "${INIT_DIR}/S99wan-manag
         echo -e "  ${GREEN}✓${NC} 开机自启: 已启用"
     fi
 else
+    rm -f "${INIT_DIR}/S99wan-manager.new" 2>/dev/null
     echo -e "  ${YELLOW}⚠${NC} 启动脚本下载失败，将使用 nohup 模式运行"
 fi
 
-# 下载管理脚本
-if download_file "${GITHUB_RAW}/scripts/wan-manager.sh" "${INSTALL_DIR}/${SCRIPT_NAME}"; then
-    chmod +x "${INSTALL_DIR}/${SCRIPT_NAME}"
+# 下载管理脚本（先写临时文件并校验为 shell 脚本，再替换正式文件）
+if download_file "${GITHUB_RAW}/scripts/wan-manager.sh" "${INSTALL_DIR}/${SCRIPT_NAME}.new" && is_script_file "${INSTALL_DIR}/${SCRIPT_NAME}.new"; then
+    chmod +x "${INSTALL_DIR}/${SCRIPT_NAME}.new"
     # 替换管理脚本中的默认路径
-    sed -i "s|INSTALL_DIR=\"/usr/bin\"|INSTALL_DIR=\"${INSTALL_DIR}\"|g" "${INSTALL_DIR}/${SCRIPT_NAME}" 2>/dev/null
-    sed -i "s|CONFIG_DIR=\"/etc/wan-manager\"|CONFIG_DIR=\"${CONFIG_DIR}\"|g" "${INSTALL_DIR}/${SCRIPT_NAME}" 2>/dev/null
-    sed -i "s|INIT_SCRIPT=\"/etc/init.d/S99wan-manager\"|INIT_SCRIPT=\"${INIT_DIR}/S99wan-manager\"|g" "${INSTALL_DIR}/${SCRIPT_NAME}" 2>/dev/null
+    sed -i "s|INSTALL_DIR=\"/usr/bin\"|INSTALL_DIR=\"${INSTALL_DIR}\"|g" "${INSTALL_DIR}/${SCRIPT_NAME}.new" 2>/dev/null
+    sed -i "s|CONFIG_DIR=\"/etc/wan-manager\"|CONFIG_DIR=\"${CONFIG_DIR}\"|g" "${INSTALL_DIR}/${SCRIPT_NAME}.new" 2>/dev/null
+    sed -i "s|INIT_SCRIPT=\"/etc/init.d/S99wan-manager\"|INIT_SCRIPT=\"${INIT_DIR}/S99wan-manager\"|g" "${INSTALL_DIR}/${SCRIPT_NAME}.new" 2>/dev/null
+    mv -f "${INSTALL_DIR}/${SCRIPT_NAME}.new" "${INSTALL_DIR}/${SCRIPT_NAME}"
     echo -e "  ${GREEN}✓${NC} 管理脚本: ${INSTALL_DIR}/${SCRIPT_NAME}"
 else
+    rm -f "${INSTALL_DIR}/${SCRIPT_NAME}.new" 2>/dev/null
     echo -e "  ${YELLOW}⚠${NC} 管理脚本下载失败"
 fi
 

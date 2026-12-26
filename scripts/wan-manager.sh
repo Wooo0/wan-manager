@@ -133,11 +133,12 @@ download_file() {
     show_progress="${4:-true}"  # 默认显示进度
     
     if command -v curl >/dev/null 2>&1; then
+        # -f：HTTP 4xx/5xx 视为失败，避免把错误页面当作正常文件保存
         # 进度条与错误信息都输出到 stderr，必须 2>&1 让用户可见
         if [ "$show_progress" = "true" ]; then
-            curl -L --progress-bar --connect-timeout 5 --max-time "$timeout" -o "$output" "$url" 2>&1
+            curl -fL --progress-bar --connect-timeout 5 --max-time "$timeout" -o "$output" "$url" 2>&1
         else
-            curl -sSL --connect-timeout 5 --max-time "$timeout" -o "$output" "$url" 2>&1
+            curl -fsSL --connect-timeout 5 --max-time "$timeout" -o "$output" "$url" 2>&1
         fi
         ret=$?
     elif command -v wget >/dev/null 2>&1; then
@@ -151,10 +152,18 @@ download_file() {
         echo -e "  ${RED}✗ 未找到 curl 或 wget，无法下载${NC}"
         return 1
     fi
-    if [ "$ret" -ne 0 ]; then
-        echo -e "  ${RED}✗ 下载失败（curl 退出码: $ret）：$url${NC}"
+    if [ "$ret" -ne 0 ] || [ ! -s "$output" ]; then
+        echo -e "  ${RED}✗ 下载失败（退出码: $ret）：$url${NC}"
+        rm -f "$output" 2>/dev/null
+        return 1
     fi
-    return "$ret"
+    return 0
+}
+
+# 校验下载到的文件是 shell 脚本（首行 shebang），避免 HTTP 错误页覆盖脚本
+is_script_file() {
+    [ -s "$1" ] || return 1
+    head -n 1 "$1" 2>/dev/null | grep -q '^#!.*sh'
 }
 
 # 下载 Release 资产（自动多镜像重试，适合国内网络）
@@ -960,7 +969,7 @@ update_service() {
         "${GITHUB_MIRROR}/scripts/wan-manager.sh" \
         "https://ghproxy.net/https://raw.githubusercontent.com/${GITHUB_REPO}/main/scripts/wan-manager.sh" \
         "${GITHUB_RAW}/scripts/wan-manager.sh"; do
-        if download_file "$s_url" "${INSTALL_DIR}/wan-manager.sh.new" 8; then
+        if download_file "$s_url" "${INSTALL_DIR}/wan-manager.sh.new" 8 && is_script_file "${INSTALL_DIR}/wan-manager.sh.new"; then
             script_updated=true
             break
         fi
@@ -990,7 +999,7 @@ update_service() {
 
     if [ ! -f "$CONFIG_FILE" ]; then
         mkdir -p "$CONFIG_DIR"
-        download_file "${GITHUB_RAW}/deploy/config.toml.example" "$CONFIG_FILE"
+        download_file "${GITHUB_RAW}/deploy/config.toml.example" "$CONFIG_FILE" && grep -q '^\[server\]' "$CONFIG_FILE" || rm -f "$CONFIG_FILE" 2>/dev/null
     fi
 
     cd /
