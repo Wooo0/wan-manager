@@ -28,24 +28,27 @@ var (
 
 // Status 插件与连接状态（供 API / 前端展示，不含任何密钥内容）。
 type Status struct {
-	Enabled        bool       `json:"enabled"`
-	Installed      bool       `json:"installed"`
-	Installing     bool       `json:"installing"`
-	InstallMessage string     `json:"install_message,omitempty"`
-	InstallError   string     `json:"install_error,omitempty"`
-	DataDir        string     `json:"data_dir"`
-	BinaryPath     string     `json:"binary_path"`
-	PluginSource   string     `json:"plugin_source,omitempty"`
-	OvpnUploaded   bool       `json:"ovpn_uploaded"`
-	OvpnInfo       *Info      `json:"ovpn_info,omitempty"`
-	AuthSaved      bool       `json:"auth_saved"`
-	Running        bool       `json:"running"`
-	Connected      bool       `json:"connected"`
-	Device         string     `json:"device,omitempty"`
-	PID            int        `json:"pid,omitempty"`
-	ConnectedAt    *time.Time `json:"connected_at,omitempty"`
-	LastError      string     `json:"last_error,omitempty"`
-	Logs           []string   `json:"logs"`
+	Enabled        bool            `json:"enabled"`
+	ActiveProfile  string          `json:"active_profile,omitempty"`
+	Installed      bool            `json:"installed"`
+	Installing     bool            `json:"installing"`
+	InstallMessage string          `json:"install_message,omitempty"`
+	InstallError   string          `json:"install_error,omitempty"`
+	DataDir        string          `json:"data_dir"`
+	BinaryPath     string          `json:"binary_path"`
+	PluginSource   string          `json:"plugin_source,omitempty"`
+	OvpnUploaded   bool            `json:"ovpn_uploaded"`
+	OvpnInfo       *Info           `json:"ovpn_info,omitempty"`
+	AuthSaved      bool            `json:"auth_saved"`
+	Running        bool            `json:"running"`
+	Connected      bool            `json:"connected"`
+	Device         string          `json:"device,omitempty"`
+	PID            int             `json:"pid,omitempty"`
+	ConnectedAt    *time.Time      `json:"connected_at,omitempty"`
+	LastError      string          `json:"last_error,omitempty"`
+	LogFile        string          `json:"log_file,omitempty"`
+	Logs           []string        `json:"logs"`
+	Profiles       []ProfileStatus `json:"profiles"`
 }
 
 // Manager 管理 OpenVPN 插件安装与客户端进程生命周期。
@@ -60,6 +63,7 @@ type Manager struct {
 	wantRunning       bool
 	running           bool
 	connected         bool
+	activeProfile     string // 当前进程/运行态所属的配置项 ID
 	dev               string
 	pid               int
 	connectedAt       time.Time
@@ -85,8 +89,17 @@ func (m *Manager) setLastErrLocked(err error) {
 	}
 }
 
-// Apply 应用配置：启用时按需启动/重启 OpenVPN 进程，关闭时停止进程。
-// 若 ovpn/账号密码/二进制未变化且进程在运行则不重启（热重载无感）。
+// resolveProfile 解析当前要运行的配置项：显式 ActiveProfile；为空时兼容旧版单文件模式（legacy）。
+func resolveProfile(cfg Config) (id, dir string) {
+	id = strings.TrimSpace(cfg.ActiveProfile)
+	if id == "" {
+		id = LegacyProfileID
+	}
+	return id, ProfileDir(cfg.DataDirResolved(), id)
+}
+
+// Apply 应用配置：启用时按需启动/重启当前选中配置项的 OpenVPN 进程，关闭时停止进程。
+// 若 ovpn/账号密码/二进制未变化且同一配置项的进程在运行则不重启（热重载无感）。
 func (m *Manager) Apply(cfg Config) error {
 	cfg.Normalize()
 	m.mu.Lock()
@@ -101,13 +114,22 @@ func (m *Manager) Apply(cfg Config) error {
 	}
 	m.wantRunning = true
 
-	fp, err := m.fingerprintLocked(cfg)
+	id, dir := resolveProfile(cfg)
+	if id != LegacyProfileID {
+		if !IsValidProfileID(id) || !ProfileExists(cfg.DataDirResolved(), id) {
+			m.stopLocked()
+			m.lastErr = "选中的 OpenVPN 配置项不存在或已被删除"
+			return errors.New(m.lastErr)
+		}
+	}
+
+	fp, err := m.fingerprintLocked(cfg, id, dir)
 	if err != nil {
 		m.stopLocked()
 		m.lastErr = err.Error()
 		return err
 	}
-	if m.running && fp == m.activeFingerprint {
+	if m.running && fp == m.activeFingerprint && m.activeProfile == id {
 		return nil
 	}
 	m.stopLocked()
@@ -127,14 +149,13 @@ func (m *Manager) Stop() {
 	m.stopLocked()
 }
 
-// fingerprintLocked 计算影响进程运行的配置指纹（ovpn/账号密码/二进制路径与大小）。
+// fingerprintLocked 计算影响某配置项进程运行的配置指纹（配置项 ID、ovpn/账号密码、二进制路径与大小）。
 // 必须在持有 m.mu 时调用。
-func (m *Manager) fingerprintLocked(cfg Config) (string, error) {
+func (m *Manager) fingerprintLocked(cfg Config, id, dir string) (string, error) {
 	if !BinaryInstalled(cfg) {
 		return "", fmt.Errorf("OpenVPN 插件尚未安装（请在面板点击「安装插件」下载）")
 	}
-	dataDir := cfg.DataDirResolved()
-	ovpn, err := ReadOvpn(dataDir)
+	ovpn, err := ReadOvpn(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return "", fmt.Errorf("尚未上传 .ovpn 配置文件")
@@ -142,17 +163,19 @@ func (m *Manager) fingerprintLocked(cfg Config) (string, error) {
 		return "", fmt.Errorf("读取 .ovpn 配置失败: %w", err)
 	}
 	info := ParseInfo(ovpn)
-	authSaved := HasAuth(dataDir)
+	authSaved := HasAuth(dir)
 	if info.HasUserPass && !authSaved && !info.InlineAuth {
 		return "", fmt.Errorf(".ovpn 启用了 auth-user-pass，请填写并保存 OpenVPN 用户名密码")
 	}
 	h := sha256.New()
 	h.Write([]byte(cfg.BinaryPathResolved()))
 	h.Write([]byte{0})
+	h.Write([]byte(id))
+	h.Write([]byte{0})
 	h.Write([]byte(ovpn))
 	h.Write([]byte{0})
 	if authSaved {
-		if b, err := os.ReadFile(AuthPath(dataDir)); err == nil {
+		if b, err := os.ReadFile(AuthPath(dir)); err == nil {
 			h.Write(b)
 		}
 	}
@@ -162,13 +185,12 @@ func (m *Manager) fingerprintLocked(cfg Config) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// prepareRuntimeLocked 读取 .ovpn、校验账号密码并生成运行时配置。
-func (m *Manager) prepareRuntimeLocked(cfg Config) (string, error) {
-	dataDir := cfg.DataDirResolved()
-	if err := EnsureDataDir(dataDir); err != nil {
+// prepareRuntimeLocked 读取配置项的 .ovpn、校验账号密码并生成运行时配置。
+func (m *Manager) prepareRuntimeLocked(cfg Config, dir string) (string, error) {
+	if err := EnsureDataDir(dir); err != nil {
 		return "", err
 	}
-	ovpn, err := ReadOvpn(dataDir)
+	ovpn, err := ReadOvpn(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return "", fmt.Errorf("尚未上传 .ovpn 配置文件")
@@ -176,26 +198,26 @@ func (m *Manager) prepareRuntimeLocked(cfg Config) (string, error) {
 		return "", fmt.Errorf("读取 .ovpn 配置失败: %w", err)
 	}
 	info := ParseInfo(ovpn)
-	authSaved := HasAuth(dataDir)
+	authSaved := HasAuth(dir)
 	if info.HasUserPass && !authSaved && !info.InlineAuth {
 		return "", fmt.Errorf(".ovpn 启用了 auth-user-pass，请填写并保存 OpenVPN 用户名密码")
 	}
 	authPath := ""
 	if authSaved {
-		authPath = AuthPath(dataDir)
+		authPath = AuthPath(dir)
 	}
 	runtimeConf, err := GenerateRuntimeConfig(ovpn, authPath)
 	if err != nil {
 		return "", err
 	}
-	runtimePath := RuntimePath(dataDir)
+	runtimePath := RuntimePath(dir)
 	if err := writeFileAtomic(runtimePath, []byte(runtimeConf), 0o600); err != nil {
 		return "", fmt.Errorf("写入运行时配置失败: %w", err)
 	}
 	return runtimePath, nil
 }
 
-// startProcessLocked 启动 OpenVPN 进程并启动日志读取与退出监控协程。
+// startProcessLocked 启动当前配置项的 OpenVPN 进程并启动日志读取与退出监控协程。
 // 必须持有 m.mu；失败时返回错误且不改变运行状态。
 func (m *Manager) startProcessLocked() error {
 	cfg := m.cfg
@@ -203,19 +225,19 @@ func (m *Manager) startProcessLocked() error {
 	if !BinaryInstalled(cfg) {
 		return fmt.Errorf("OpenVPN 插件尚未安装（请在面板点击「安装插件」下载）")
 	}
-	dataDir := cfg.DataDirResolved()
-	runtimePath, err := m.prepareRuntimeLocked(cfg)
+	id, dir := resolveProfile(cfg)
+	runtimePath, err := m.prepareRuntimeLocked(cfg, dir)
 	if err != nil {
 		return err
 	}
-	rotateLogIfNeeded(dataDir)
+	rotateLogIfNeeded(dir)
 
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		return fmt.Errorf("创建日志管道失败: %w", err)
 	}
 	cmd := exec.Command(cfg.BinaryPathResolved(), "--config", runtimePath)
-	cmd.Dir = dataDir
+	cmd.Dir = dir
 	cmd.Env = pluginEnv(cfg)
 	cmd.Stdout = pw
 	cmd.Stderr = pw
@@ -235,14 +257,15 @@ func (m *Manager) startProcessLocked() error {
 	m.proc = cmd
 	m.running = true
 	m.connected = false
+	m.activeProfile = id
 	m.dev = ""
 	m.pid = cmd.Process.Pid
 	m.connectedAt = time.Time{}
 	m.lastErr = ""
 
-	go m.readOutput(pr, thisGen, dataDir)
+	go m.readOutput(pr, thisGen, dir)
 	go m.waitProcess(cmd, thisGen, stopCh, waitCh)
-	log.Printf("OpenVPN 进程已启动 (pid %d, config %s)", m.pid, runtimePath)
+	log.Printf("OpenVPN 进程已启动 (pid %d, profile %s, config %s)", m.pid, id, runtimePath)
 	return nil
 }
 
@@ -274,6 +297,7 @@ func (m *Manager) stopLocked() {
 	m.waitCh = nil
 	m.running = false
 	m.connected = false
+	m.activeProfile = ""
 	m.dev = ""
 	m.pid = 0
 	m.connectedAt = time.Time{}
@@ -470,46 +494,123 @@ func (m *Manager) IsInstalling() bool {
 	return m.installing
 }
 
-// Status 返回当前状态快照（含最近日志）。
+// Status 返回当前状态快照（含所有配置项状态与最近日志）。
 func (m *Manager) Status(cfg Config, logLines int) Status {
 	cfg.Normalize()
 	dataDir := cfg.DataDirResolved()
-	ovpnPath := OvpnPath(dataDir)
-	ovpnInfo := (*Info)(nil)
-	if b, err := os.ReadFile(ovpnPath); err == nil {
-		info := ParseInfo(string(b))
-		ovpnInfo = &info
-	}
 
 	m.mu.Lock()
+	installing := m.installing
+	installMsg := m.installMsg
+	installErr := m.installErr
+	runProfile := m.activeProfile
+	running := m.running
+	connected := m.connected
+	dev := m.dev
+	pid := m.pid
+	connectedAt := m.connectedAt
+	lastErr := m.lastErr
+	m.mu.Unlock()
+
+	// 当前目标配置项：启用时优先取 ActiveProfile，为空兼容旧版单文件（legacy）；未启用时无活动配置项
+	activeID := ""
+	if cfg.Enabled {
+		activeID = strings.TrimSpace(cfg.ActiveProfile)
+		if activeID == "" {
+			activeID = LegacyProfileID
+		}
+	}
+
+	metas := ListProfiles(dataDir)
+	profiles := make([]ProfileStatus, 0, len(metas))
+	for _, meta := range metas {
+		dir := ProfileDir(dataDir, meta.ID)
+		ps := ProfileStatus{
+			ID:              meta.ID,
+			Name:            meta.Name,
+			Source:          meta.Source,
+			ConnectionIndex: meta.ConnectionIndex,
+			LogFile:         LogPath(dir),
+		}
+		if b, err := os.ReadFile(OvpnPath(dir)); err == nil {
+			info := ParseInfo(string(b))
+			ps.OvpnUploaded = true
+			ps.OvpnInfo = &info
+		}
+		ps.AuthSaved = HasAuth(dir)
+		ps.Active = activeID != "" && activeID == meta.ID
+
+		if runProfile != "" && runProfile == meta.ID {
+			ps.Running = running
+			ps.Connected = connected
+			ps.Device = dev
+			ps.PID = pid
+			if connected && !connectedAt.IsZero() {
+				t := connectedAt
+				ps.ConnectedAt = &t
+			}
+			if !connected {
+				ps.LastError = lastErr
+			}
+		} else if ps.Active && lastErr != "" && !connected && runProfile != meta.ID {
+			// 启动失败或配置项丢失时，把管理器的最近错误归属到当前选中的配置项
+			ps.LastError = lastErr
+		}
+		profiles = append(profiles, ps)
+	}
+
+	var top *ProfileStatus
+	if activeID != "" {
+		for i := range profiles {
+			if profiles[i].ID == activeID {
+				top = &profiles[i]
+				break
+			}
+		}
+	}
+	if top == nil {
+		for i := range profiles {
+			if profiles[i].ID == LegacyProfileID {
+				top = &profiles[i]
+				break
+			}
+		}
+	}
+	if top == nil && len(profiles) > 0 {
+		top = &profiles[0]
+	}
+
 	st := Status{
-		Enabled:        m.cfg.Enabled,
-		Installing:     m.installing,
-		InstallMessage: m.installMsg,
-		InstallError:   m.installErr,
+		Enabled:        cfg.Enabled,
+		ActiveProfile:  strings.TrimSpace(cfg.ActiveProfile),
+		Installing:     installing,
+		InstallMessage: installMsg,
+		InstallError:   installErr,
 		DataDir:        dataDir,
 		BinaryPath:     cfg.BinaryPathResolved(),
 		PluginSource:   PluginSource(cfg),
-		OvpnUploaded:   ovpnInfo != nil,
-		OvpnInfo:       ovpnInfo,
-		AuthSaved:      HasAuth(dataDir),
-		Running:        m.running,
-		Connected:      m.connected,
-		Device:         m.dev,
-		PID:            m.pid,
-		LastError:      m.lastErr,
+		LogFile:        LogPath(dataDir),
+		Profiles:       profiles,
 	}
-	if !st.Connected {
-		st.LastError = firstNonEmpty(m.lastErr, st.LastError)
+	if top != nil {
+		st.OvpnUploaded = top.OvpnUploaded
+		st.OvpnInfo = top.OvpnInfo
+		st.AuthSaved = top.AuthSaved
+		st.Running = top.Running
+		st.Connected = top.Connected
+		st.Device = top.Device
+		st.PID = top.PID
+		st.ConnectedAt = top.ConnectedAt
+		if top.LogFile != "" {
+			st.LogFile = top.LogFile
+		}
+		if !top.Connected {
+			st.LastError = top.LastError
+		}
 	}
-	if m.connected && !m.connectedAt.IsZero() {
-		t := m.connectedAt
-		st.ConnectedAt = &t
+	if !st.Connected && st.LastError == "" && lastErr != "" {
+		st.LastError = lastErr
 	}
-	if m.installErr == "" {
-		st.InstallMessage = m.installMsg
-	}
-	m.mu.Unlock()
 
 	st.Installed = BinaryInstalled(cfg)
 	st.Enabled = cfg.Enabled

@@ -330,37 +330,48 @@
                         </div>
                     </div>
                     <div class="form-group">
-                        <div class="form-check">
-                            <input type="checkbox" class="form-check-input" id="ovpnEnabled">
-                            <label class="form-check-label" for="ovpnEnabled">启用 OpenVPN 客户端（保存后立即连接）</label>
+                        <div style="font-size: 12px; color: var(--text-muted); line-height: 1.7;">
+                            连接与断开在下方各配置项上操作（同一时间仅允许一个配置项在线）；保存本区块设置不会改变当前连接状态。
                         </div>
                     </div>
                     <button class="btn btn-primary" onclick="saveOpenVPNConfig()">保存并应用</button>
                 </div>
 
                 <div class="routing-card" style="margin-bottom: 16px;">
-                    <div class="routing-card-title">.ovpn 配置与账号密码</div>
+                    <div class="routing-card-title">上传 .ovpn 配置项</div>
                     <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 10px; line-height: 1.7;">
-                        请上传包含完整证书与私钥的客户端 .ovpn（私钥保存后不会在页面/接口回显）；程序生成运行时配置时会剥离 <code>redirect-gateway</code>、<code>route</code>、<code>up/down</code> 等指令，由本工具通过独立路由表接管分流。
+                        支持一次选择多个 .ovpn 文件；单个文件内含多个 <code>&lt;connection&gt;</code> 配置块时会自动拆分为多个可独立连接/断开的配置项。私钥与账号密码仅保存在路由器本地（0600），页面与接口不会回显。<br>
+                        未命中的流量仍按原有 WAN 分流规则走；程序生成运行时配置时会剥离 <code>redirect-gateway</code>、<code>route</code>、<code>up/down</code> 等指令，由本工具通过独立路由表接管分流。
                     </div>
                     <div class="form-group">
-                        <label class="form-label">选择 .ovpn 文件</label>
-                        <input type="file" class="form-input" id="ovpnFile" accept=".ovpn,.conf,.txt">
+                        <label class="form-label">选择 .ovpn 文件（可多选）</label>
+                        <input type="file" class="form-input" id="ovpnFile" accept=".ovpn,.conf,.txt" multiple>
                     </div>
                     <div class="form-group">
-                        <label class="form-label">OpenVPN 用户名（配置含 auth-user-pass 时填写）</label>
+                        <label class="form-label">OpenVPN 用户名（可选，应用到本次上传的配置项）</label>
                         <input class="form-input" id="ovpnUsername" autocomplete="off">
                     </div>
                     <div class="form-group">
-                        <label class="form-label">OpenVPN 密码</label>
+                        <label class="form-label">OpenVPN 密码（可选）</label>
                         <input type="password" class="form-input" id="ovpnPassword" autocomplete="new-password">
                     </div>
                     <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px;">
-                        <button class="btn btn-primary" onclick="uploadOvpn()">上传并保存 .ovpn</button>
-                        <button class="btn btn-secondary" onclick="saveOvpnAuth()">仅保存账号密码</button>
-                        <button class="btn btn-danger" onclick="deleteOvpn()">删除 .ovpn</button>
+                        <button class="btn btn-primary" onclick="uploadOvpn()">上传选中的 .ovpn</button>
                     </div>
                     <div id="ovpnUploadStatus" style="font-size: 12px; color: var(--text-muted); line-height: 1.8;"></div>
+                </div>
+
+                <div class="routing-card" style="margin-bottom: 16px;">
+                    <div class="routing-card-title">配置项（选择并连接 / 断开）</div>
+                    <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 10px; line-height: 1.7;">
+                        聚合展示所有 .ovpn 文件及其拆分出的配置项；同一时间仅一个配置项在线，连接新配置项会自动断开原连接。每个配置项可单独编辑账号密码。
+                    </div>
+                    <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 10px;">
+                        <select class="form-select" id="ovpnProfileSelect" style="max-width: 460px; flex: 1 1 260px;" onchange="selectOVPNProfile(this.value)"></select>
+                        <button class="btn btn-primary" id="ovpnConnectBtn" onclick="connectSelectedProfile()">连接所选</button>
+                        <button class="btn btn-danger" id="ovpnDisconnectBtn" onclick="disconnectSelectedProfile()">断开</button>
+                    </div>
+                    <div id="ovpnProfiles"></div>
                 </div>
 
                 <div class="routing-card" style="margin-bottom: 16px;">
@@ -425,6 +436,36 @@
                 </form>
             </div>
         </div>
+
+    <!-- OpenVPN 配置项账号密码编辑弹窗 -->
+    <div id="ovpnAuthModal" class="modal-overlay" style="display: none;">
+        <div class="modal">
+            <div class="modal-header">
+                <h3 class="modal-title">编辑账号密码</h3>
+                <button class="modal-close" onclick="closeOvpnAuthModal()">&times;</button>
+            </div>
+            <input type="hidden" id="ovpnAuthProfileId">
+            <div style="font-size: 12px; color: var(--text-muted); line-height: 1.7; margin-bottom: 10px;">
+                配置项：<strong id="ovpnAuthProfileName">-</strong>（账号密码仅保存到该配置项目录，接口不会回显已保存密码）
+            </div>
+            <div class="form-group">
+                <label class="form-label">OpenVPN 用户名</label>
+                <input class="form-input" id="ovpnAuthUsername" autocomplete="off">
+            </div>
+            <div class="form-group">
+                <label class="form-label">OpenVPN 密码</label>
+                <input type="password" class="form-input" id="ovpnAuthPassword" autocomplete="new-password">
+            </div>
+            <div id="ovpnAuthError" style="color: #ef5350; font-size: 12px; margin-bottom: 8px; display: none;"></div>
+            <div class="modal-footer" style="justify-content: space-between;">
+                <button type="button" class="btn btn-danger" onclick="clearOvpnAuth()">清除已保存账号密码</button>
+                <div style="display: flex; gap: 8px;">
+                    <button type="button" class="btn btn-secondary" onclick="closeOvpnAuthModal()">取消</button>
+                    <button type="button" class="btn btn-primary" onclick="saveOvpnAuth()">保存</button>
+                </div>
+            </div>
+        </div>
+    </div>
 
     <!-- 静态路由编辑弹窗 -->
     <div id="staticRouteModal" class="modal-overlay" style="display: none;">

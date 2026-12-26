@@ -48,16 +48,17 @@ type Rule struct {
 
 // Config routing.toml 的 [openvpn] 段。
 type Config struct {
-	Enabled      bool   `toml:"enabled" json:"enabled"`             // 是否启用 OpenVPN 客户端
-	Mode         string `toml:"mode" json:"mode"`                   // split（规则分流，默认）或 global（全局）
-	BindWAN      string `toml:"bind_wan" json:"bind_wan"`           // 连接服务端使用的底层物理 WAN 名（空则取第一个 WAN）
-	LanInterface string `toml:"lan_interface" json:"lan_interface"` // LAN 接口名（默认 br-lan）
-	BlockIPv6    bool   `toml:"block_ipv6" json:"block_ipv6"`       // 连接期间阻断转发 IPv6，防止 IPv6 泄漏
-	Table        int    `toml:"table" json:"table"`                 // VPN 路由表编号（默认 102）
-	DataDir      string `toml:"data_dir" json:"data_dir"`           // 插件数据目录（默认 <可执行文件目录>/openvpn）
-	BinaryPath   string `toml:"binary_path" json:"binary_path"`     // openvpn 可执行文件（默认 <data_dir>/bin/openvpn）
-	DownloadURL  string `toml:"download_url" json:"download_url"`   // 自定义插件下载地址（留空时使用 OpenWrt 软件源 .ipk；自定义需配套 <url>.sha256）
-	Rules        []Rule `toml:"rules" json:"rules"`                 // 分流规则（split 模式生效）
+	Enabled       bool   `toml:"enabled" json:"enabled"`               // 是否启用 OpenVPN 客户端（有配置项连接时为 true）
+	ActiveProfile string `toml:"active_profile" json:"active_profile"` // 当前选中/连接的配置项 ID（空=未连接；启用时为空则兼容旧版单文件）
+	Mode          string `toml:"mode" json:"mode"`                     // split（规则分流，默认）或 global（全局）
+	BindWAN       string `toml:"bind_wan" json:"bind_wan"`             // 连接服务端使用的底层物理 WAN 名（空则取第一个 WAN）
+	LanInterface  string `toml:"lan_interface" json:"lan_interface"`   // LAN 接口名（默认 br-lan）
+	BlockIPv6     bool   `toml:"block_ipv6" json:"block_ipv6"`         // 连接期间阻断转发 IPv6，防止 IPv6 泄漏
+	Table         int    `toml:"table" json:"table"`                   // VPN 路由表编号（默认 102）
+	DataDir       string `toml:"data_dir" json:"data_dir"`             // 插件数据目录（默认 <可执行文件目录>/openvpn）
+	BinaryPath    string `toml:"binary_path" json:"binary_path"`       // openvpn 可执行文件（默认 <data_dir>/bin/openvpn）
+	DownloadURL   string `toml:"download_url" json:"download_url"`     // 自定义插件下载地址（留空时使用 OpenWrt 软件源 .ipk；自定义需配套 <url>.sha256）
+	Rules         []Rule `toml:"rules" json:"rules"`                   // 分流规则（split 模式生效）
 }
 
 // DefaultConfig 返回默认 OpenVPN 配置（默认关闭，不内嵌任何二进制）。
@@ -76,6 +77,7 @@ func (c *Config) Normalize() {
 	if c.Mode != ModeGlobal && c.Mode != ModeSplit {
 		c.Mode = ModeSplit
 	}
+	c.ActiveProfile = strings.TrimSpace(c.ActiveProfile)
 	c.LanInterface = strings.TrimSpace(c.LanInterface)
 	if c.LanInterface == "" || !validIfaceName(c.LanInterface) {
 		c.LanInterface = DefaultLanInterface

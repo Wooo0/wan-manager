@@ -1,13 +1,31 @@
-// WAN Manager 前端模块 — OpenVPN 客户端插件管理
+// WAN Manager 前端模块 — OpenVPN 客户端插件与多配置项管理
 
 let _ovpnConfig = null;
 let _ovpnStatus = null;
 let _ovpnRules = [];
 let _ovpnWanList = [];
 let _ovpnTimer = null;
+let _ovpnSelectedId = '';
+let _ovpnLastUpload = '';
 
 function _ovpnSplitLines(v) {
     return String(v || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+}
+
+function _ovpnProfiles() {
+    return (_ovpnStatus && Array.isArray(_ovpnStatus.profiles)) ? _ovpnStatus.profiles : [];
+}
+
+function _ovpnSyncSelectedProfile() {
+    const profiles = _ovpnProfiles();
+    const ids = profiles.map(p => p.id);
+    if (_ovpnSelectedId && ids.indexOf(_ovpnSelectedId) >= 0) return;
+    const activeId = (_ovpnStatus && _ovpnStatus.active_profile) || '';
+    if (activeId && ids.indexOf(activeId) >= 0) {
+        _ovpnSelectedId = activeId;
+    } else {
+        _ovpnSelectedId = ids.length ? ids[0] : '';
+    }
 }
 
 async function loadOpenVPN() {
@@ -23,9 +41,11 @@ async function loadOpenVPN() {
         _ovpnStatus = data.status || {};
         _ovpnWanList = data.wan_list || [];
         _ovpnRules = Array.isArray(_ovpnConfig.rules) ? _ovpnConfig.rules : [];
+        _ovpnSyncSelectedProfile();
         fillOVPNForm();
         renderOVPNRules();
         renderOVPNStatus();
+        renderOVPNProfiles();
         renderOVPNUploadStatus(data);
     } catch (e) {
         console.error('loadOpenVPN failed:', e);
@@ -44,7 +64,9 @@ async function refreshOpenVPNStatus() {
         const data = await res.json();
         if (data.config) _ovpnConfig = data.config;
         if (data.status) _ovpnStatus = data.status;
+        _ovpnSyncSelectedProfile();
         renderOVPNStatus();
+        renderOVPNProfiles();
         renderOVPNUploadStatus(data);
     } catch (e) {
         // 静默忽略轮询错误
@@ -66,7 +88,35 @@ function fillOVPNForm() {
     setVal('ovpnLanInterface', cfg.lan_interface || 'br-lan');
     setVal('ovpnTable', cfg.table || 102);
     setChecked('ovpnBlockIPv6', cfg.block_ipv6);
-    setChecked('ovpnEnabled', cfg.enabled);
+}
+
+function _ovpnStateText(p) {
+    if (p.connected) return '已连接';
+    if (p.running) return '连接中';
+    if (p.active) return p.last_error ? '连接失败' : '等待启动';
+    if (p.last_error) return '连接失败';
+    return '未连接';
+}
+
+function _ovpnStateHtml(p) {
+    if (p.connected) {
+        let html = '<span style="color: var(--success); font-weight: 600;">● 已连接</span>';
+        if (p.device) html += `　设备：<code>${escapeHtml(p.device)}</code>`;
+        if (p.connected_at) html += `<div style="font-size:12px; color: var(--text-muted);">连接时间：${escapeHtml(new Date(p.connected_at).toLocaleString())}</div>`;
+        return html;
+    }
+    if (p.running) {
+        let html = '<span style="color: var(--warning); font-weight: 600;">● 连接中</span>';
+        if (p.pid) html += `　PID：${escapeHtml(p.pid)}`;
+        return html;
+    }
+    if (p.active && !p.last_error) {
+        return '<span style="color: var(--warning); font-weight: 600;">● 等待启动</span>';
+    }
+    if (p.last_error) {
+        return `<span style="color: #ef5350; font-weight: 600;">● 连接失败</span><div style="font-size:12px; color:#ef5350; word-break:break-all;">${escapeHtml(p.last_error)}</div>`;
+    }
+    return '<span style="color: var(--text-muted); font-weight: 600;">● 未连接</span>';
 }
 
 function renderOVPNStatus() {
@@ -94,31 +144,34 @@ function renderOVPNStatus() {
         if (installEl) installEl.innerHTML += `<div style="color:#ef5350; font-size:12px; margin-top:4px;">安装失败：${escapeHtml(st.install_error)}</div>`;
     }
     if (binEl) binEl.textContent = `可执行文件：${st.binary_path || cfg.binary_path || '-'}　数据目录：${st.data_dir || '-'}`;
+
+    const profiles = _ovpnProfiles();
+    const active = profiles.find(p => p.active);
     if (topEl) {
-        if (!cfg.enabled) topEl.textContent = 'OpenVPN 已关闭';
-        else if (st.connected) topEl.textContent = `已连接${st.device ? ' · ' + st.device : ''}`;
-        else if (st.running) topEl.textContent = '正在连接...';
-        else topEl.textContent = 'OpenVPN 已启用 · 未连接';
+        if (active) {
+            if (active.connected) topEl.textContent = `已连接 · ${active.name}${active.device ? ' · ' + active.device : ''}`;
+            else if (active.running) topEl.textContent = `正在连接... · ${active.name}`;
+            else if (active.last_error) topEl.textContent = `连接失败 · ${active.name}`;
+            else topEl.textContent = `等待启动 · ${active.name}`;
+        } else if (profiles.length === 0) {
+            topEl.textContent = '未上传配置项';
+        } else {
+            topEl.textContent = '未连接（选择配置项后点击连接）';
+        }
     }
 
     const conn = document.getElementById('ovpnConnStatus');
     if (conn) {
         const lines = [];
         const modeLabel = (cfg.mode === 'global') ? '全局模式' : '规则分流';
-        lines.push(`<div>开关：${cfg.enabled ? '<span style="color: var(--success);">已启用</span>' : '<span style="color: var(--text-muted);">已关闭</span>'}　模式：${escapeHtml(modeLabel)}　路由表：${escapeHtml(cfg.table || 102)}　底层 WAN：${escapeHtml(cfg.bind_wan || '自动')}</div>`);
-        let stateHtml;
-        if (st.connected) {
-            stateHtml = '<span style="color: var(--success); font-weight: 600;">● 已连接</span>';
-            if (st.device) stateHtml += `　设备：<code>${escapeHtml(st.device)}</code>`;
-            if (st.connected_at) stateHtml += `　连接时间：${escapeHtml(new Date(st.connected_at).toLocaleString())}`;
-        } else if (st.running) {
-            stateHtml = '<span style="color: var(--warning); font-weight: 600;">● 连接中</span>';
-            if (st.pid) stateHtml += `　PID：${st.pid}`;
+        lines.push(`<div>分流模式：${escapeHtml(modeLabel)}　路由表：${escapeHtml(cfg.table || 102)}　底层 WAN：${escapeHtml(cfg.bind_wan || '自动')}　配置项数量：${profiles.length}</div>`);
+        if (active) {
+            lines.push(`<div>当前配置项：<strong>${escapeHtml(active.name)}</strong>${active.source ? `（${escapeHtml(active.source)}）` : ''}</div>`);
+            lines.push(`<div>状态：${_ovpnStateHtml(active)}</div>`);
         } else {
-            stateHtml = '<span style="color: var(--text-muted); font-weight: 600;">● 未运行</span>';
+            lines.push('<div>状态：<span style="color: var(--text-muted); font-weight: 600;">● 未连接</span></div>');
         }
-        lines.push(`<div>状态：${stateHtml}</div>`);
-        if (st.last_error) {
+        if (!active && st.last_error) {
             lines.push(`<div style="color:#ef5350;">错误：${escapeHtml(st.last_error)}</div>`);
         }
         conn.innerHTML = lines.join('');
@@ -131,23 +184,95 @@ function renderOVPNStatus() {
         logEl.scrollTop = logEl.scrollHeight;
     }
     const logPathEl = document.getElementById('ovpnLogPath');
-    if (logPathEl) logPathEl.textContent = cfg.data_dir ? `日志文件：${cfg.data_dir}/openvpn.log` : '';
+    if (logPathEl) logPathEl.textContent = st.log_file ? `日志文件：${st.log_file}` : '';
+}
+
+function renderOVPNProfiles() {
+    const st = _ovpnStatus || {};
+    const profiles = _ovpnProfiles();
+
+    const sel = document.getElementById('ovpnProfileSelect');
+    if (sel) {
+        if (profiles.length === 0) {
+            sel.innerHTML = '<option value="">（暂无配置项）</option>';
+            sel.value = '';
+        } else {
+            sel.innerHTML = profiles.map(p => {
+                const src = p.source ? ` · ${p.source}` : '';
+                return `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name || p.id)} · ${escapeHtml(_ovpnStateText(p))}${escapeHtml(src)}</option>`;
+            }).join('');
+            sel.value = _ovpnSelectedId || '';
+        }
+    }
+    const btnConn = document.getElementById('ovpnConnectBtn');
+    const btnDisc = document.getElementById('ovpnDisconnectBtn');
+    if (btnConn) btnConn.disabled = !_ovpnSelectedId;
+    if (btnDisc) btnDisc.disabled = !profiles.some(p => p.active || p.running || p.connected);
+
+    const div = document.getElementById('ovpnProfiles');
+    if (!div) return;
+    if (profiles.length === 0) {
+        div.innerHTML = '<div class="empty-state">暂无 .ovpn 配置项，请先在上方上传 .ovpn 文件</div>';
+        return;
+    }
+    div.innerHTML = `
+        <table class="rule-table">
+            <thead>
+                <tr>
+                    <th>选择</th>
+                    <th>配置项</th>
+                    <th>远端 / 协议</th>
+                    <th>账号凭据</th>
+                    <th>连接状态</th>
+                    <th>操作</th>
+                </tr>
+            </thead>
+            <tbody>
+                ${profiles.map(p => {
+                    const info = p.ovpn_info || {};
+                    const remotes = (info.remotes || []).map(r => `${escapeHtml(r.host)}:${escapeHtml(r.port)}${r.proto ? '/' + escapeHtml(r.proto) : ''}`).join('<br>') || '-';
+                    const proto = info.proto ? `<div style="font-size:12px; color: var(--text-muted);">proto ${escapeHtml(info.proto)} · dev ${escapeHtml(info.dev || 'tun')}</div>` : '';
+                    let authHtml;
+                    if (p.auth_saved) authHtml = '<span style="color: var(--success);">已保存</span>';
+                    else if (!info.has_user_pass) authHtml = '<span style="color: var(--text-muted);">无需认证</span>';
+                    else if (info.inline_auth) authHtml = '<span style="color: var(--text-muted);">内联凭据</span>';
+                    else authHtml = '<span style="color: var(--warning);">未填写</span>';
+                    const busy = p.active || p.running || p.connected;
+                    const primaryBtn = busy
+                        ? `<button class="btn btn-danger" onclick="disconnectProfile('${escapeHtml(p.id)}')">断开</button>`
+                        : `<button class="btn btn-primary" onclick="connectProfile('${escapeHtml(p.id)}')">连接</button>`;
+                    return `
+                    <tr>
+                        <td>
+                            <input type="radio" name="ovpnProfileSel" value="${escapeHtml(p.id)}" ${p.id === _ovpnSelectedId ? 'checked' : ''} onclick="selectOVPNProfile(this.value)">
+                        </td>
+                        <td>
+                            <div>${escapeHtml(p.name || p.id)}</div>
+                            ${p.source ? `<div style="font-size:12px; color: var(--text-muted);">来源：${escapeHtml(p.source)}</div>` : ''}
+                        </td>
+                        <td>${remotes}${proto}</td>
+                        <td>${authHtml}</td>
+                        <td>${_ovpnStateHtml(p)}</td>
+                        <td style="white-space: nowrap;">
+                            ${primaryBtn}
+                            <button class="btn btn-secondary" onclick="openOvpnAuthModal('${escapeHtml(p.id)}')">账号密码</button>
+                            <button class="btn btn-danger" onclick="deleteOvpnProfile('${escapeHtml(p.id)}')">删除</button>
+                        </td>
+                    </tr>`;
+                }).join('')}
+            </tbody>
+        </table>
+    `;
 }
 
 function renderOVPNUploadStatus(data) {
     const el = document.getElementById('ovpnUploadStatus');
     if (!el) return;
     const st = (data && data.status) || _ovpnStatus || {};
-    const info = st.ovpn_info;
+    const profiles = (st.profiles || []);
     const parts = [];
-    if (st.ovpn_uploaded && info) {
-        const remotes = (info.remotes || []).map(r => `${r.host}:${r.port}${r.proto ? '/' + r.proto : ''}`).join(', ') || '-';
-        parts.push(`已上传 .ovpn：${escapeHtml(remotes)}　协议：${escapeHtml(info.proto || '-')}　设备：${escapeHtml(info.dev || 'tun')}`);
-        parts.push(`内容检测：私钥 ${info.has_private_key ? '有' : '无'}　证书 ${info.has_cert ? '有' : '无'}　CA ${info.has_ca ? '有' : '无'}　tls-auth ${info.has_tls_auth ? '有' : '无'}　tls-crypt ${info.has_tls_crypt ? '有' : '无'}　账号认证 ${info.has_user_pass ? '需要' : '不需要'}`);
-    } else {
-        parts.push('尚未上传 .ovpn 配置文件');
-    }
-    parts.push(`账号密码：${st.auth_saved ? '<span style="color: var(--success);">已保存</span>' : '未保存'}`);
+    if (_ovpnLastUpload) parts.push(escapeHtml(_ovpnLastUpload));
+    parts.push(`当前共 ${profiles.length} 个配置项；每个配置项可单独编辑账号密码并连接/断开（同一时间仅允许一个配置项在线）。`);
     el.innerHTML = parts.join('<br>');
 }
 
@@ -203,7 +328,8 @@ function _collectOVPNFormConfig() {
         throw new Error('VPN 路由表编号必须为 1-252 的整数');
     }
     return {
-        enabled: !!document.getElementById('ovpnEnabled').checked,
+        enabled: !!(_ovpnConfig && _ovpnConfig.enabled),
+        active_profile: (_ovpnConfig && _ovpnConfig.active_profile) || '',
         mode: document.getElementById('ovpnMode').value,
         bind_wan: document.getElementById('ovpnBindWAN').value,
         lan_interface: (document.getElementById('ovpnLanInterface').value || '').trim() || 'br-lan',
@@ -231,6 +357,7 @@ function _applyOVPNResponse(data) {
     if (data.config) _ovpnConfig = data.config;
     if (data.status) _ovpnStatus = data.status;
     _ovpnRules = (_ovpnConfig && Array.isArray(_ovpnConfig.rules)) ? _ovpnConfig.rules : [];
+    _ovpnSyncSelectedProfile();
 }
 
 async function saveOpenVPNConfig() {
@@ -247,12 +374,9 @@ async function saveOpenVPNConfig() {
         fillOVPNForm();
         renderOVPNRules();
         renderOVPNStatus();
+        renderOVPNProfiles();
         renderOVPNUploadStatus(data);
-        if (data.status && !data.status.installed && data.config.enabled) {
-            showToast('已保存，正在自动下载安装 OpenVPN 插件（也可点击「安装插件」查看进度）', 'success');
-        } else {
-            showToast(data.message || 'OpenVPN 设置已保存', 'success');
-        }
+        showToast(data.message || 'OpenVPN 设置已保存', 'success');
     } catch (e) {
         showToast(e.message || '保存失败', 'error');
     }
@@ -270,6 +394,7 @@ async function installOpenVPN() {
             showToast(data.message || '插件安装失败', 'error');
             if (data.status) { _ovpnStatus = data.status; }
             renderOVPNStatus();
+            renderOVPNProfiles();
             return;
         }
         showToast(data.message || '插件安装成功', 'success');
@@ -280,77 +405,209 @@ async function installOpenVPN() {
     }
 }
 
-async function _postOvpn(body) {
-    const res = await fetch('/api/v1/openvpn/ovpn', {
+async function _postOvpnProfiles(body) {
+    const res = await fetch('/api/v1/openvpn/profiles', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body)
     });
     const data = await res.json();
-    if (!res.ok) throw new Error(data.message || '保存失败');
+    if (!res.ok) throw new Error(data.message || '上传失败');
     return data;
 }
 
 async function uploadOvpn() {
     const fileInput = document.getElementById('ovpnFile');
-    const file = fileInput && fileInput.files && fileInput.files[0];
-    if (!file) {
+    const files = (fileInput && fileInput.files) ? Array.from(fileInput.files) : [];
+    if (!files.length) {
         showToast('请先选择 .ovpn 文件', 'error');
         return;
     }
-    if (file.size > 2 * 1024 * 1024) {
-        showToast('.ovpn 文件过大（上限 2MB）', 'error');
-        return;
-    }
     const username = (document.getElementById('ovpnUsername').value || '').trim();
     const password = document.getElementById('ovpnPassword').value || '';
-    try {
-        const content = await file.text();
-        const body = { content: content };
-        if (username || password) { body.username = username; body.password = password; }
-        const data = await _postOvpn(body);
-        _applyOVPNResponse(data);
-        document.getElementById('ovpnPassword').value = '';
-        if (fileInput) fileInput.value = '';
-        fillOVPNForm();
-        renderOVPNStatus();
-        renderOVPNUploadStatus(data);
-        showToast(data.message || '已保存 .ovpn 配置', 'success');
-    } catch (e) {
-        showToast(e.message || '上传 .ovpn 失败', 'error');
+    if ((username && !password) || (!username && password)) {
+        showToast('用户名与密码需同时填写（或都留空）', 'error');
+        return;
     }
+    let okFiles = 0;
+    let totalProfiles = 0;
+    const errors = [];
+    for (const file of files) {
+        if (file.size > 2 * 1024 * 1024) {
+            errors.push(`${file.name}: 文件过大（上限 2MB）`);
+            continue;
+        }
+        try {
+            const content = await file.text();
+            const body = { filename: file.name, content: content };
+            if (username || password) { body.username = username; body.password = password; }
+            const data = await _postOvpnProfiles(body);
+            okFiles++;
+            totalProfiles += (data.profiles || []).length;
+        } catch (e) {
+            errors.push(`${file.name}: ${e.message || '上传失败'}`);
+        }
+    }
+    if (okFiles > 0) {
+        _ovpnLastUpload = `最近上传成功 ${okFiles} 个文件，生成/更新 ${totalProfiles} 个配置项`;
+        const pwdEl = document.getElementById('ovpnPassword');
+        if (pwdEl) pwdEl.value = '';
+    }
+    if (fileInput) fileInput.value = '';
+    await loadOpenVPN();
+    if (errors.length) showToast(`部分文件上传失败：${errors.join('；')}`, 'error');
+    else if (okFiles > 0) showToast(`上传成功：${okFiles} 个文件 / ${totalProfiles} 个配置项`, 'success');
+}
+
+function selectOVPNProfile(id) {
+    _ovpnSelectedId = id || '';
+    renderOVPNProfiles();
+}
+
+function connectSelectedProfile() {
+    if (!_ovpnSelectedId) {
+        showToast('请先选择或上传一个配置项', 'error');
+        return;
+    }
+    connectProfile(_ovpnSelectedId);
+}
+
+function disconnectSelectedProfile() {
+    const profiles = _ovpnProfiles();
+    const active = profiles.find(p => p.active || p.running || p.connected);
+    const target = active ? active.id : _ovpnSelectedId;
+    if (!target) {
+        showToast('当前没有可断开的配置项', 'error');
+        return;
+    }
+    disconnectProfile(target);
+}
+
+async function _postProfileAction(id, action) {
+    const res = await fetch(`/api/v1/openvpn/profiles/${encodeURIComponent(id)}/${action}`, { method: 'POST' });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.message || '操作失败');
+    return data;
+}
+
+async function connectProfile(id) {
+    try {
+        const data = await _postProfileAction(id, 'connect');
+        if (data.status) _ovpnStatus = data.status;
+        _ovpnSelectedId = id;
+        renderOVPNStatus();
+        renderOVPNProfiles();
+        renderOVPNUploadStatus();
+        const p = _ovpnProfiles().find(x => x.id === id);
+        if (p && p.last_error) showToast(`连接失败：${p.last_error}`, 'error');
+        else showToast(data.message || '正在连接所选配置项', 'success');
+    } catch (e) {
+        showToast(e.message || '连接失败', 'error');
+    }
+}
+
+async function disconnectProfile(id) {
+    try {
+        const data = await _postProfileAction(id, 'disconnect');
+        if (data.status) _ovpnStatus = data.status;
+        renderOVPNStatus();
+        renderOVPNProfiles();
+        renderOVPNUploadStatus();
+        showToast(data.message || '已断开连接', 'success');
+    } catch (e) {
+        showToast(e.message || '断开失败', 'error');
+    }
+}
+
+function openOvpnAuthModal(id) {
+    const modal = document.getElementById('ovpnAuthModal');
+    if (!modal) return;
+    const p = _ovpnProfiles().find(x => x.id === id);
+    document.getElementById('ovpnAuthProfileId').value = id;
+    document.getElementById('ovpnAuthProfileName').textContent = p ? (p.name || p.id) : id;
+    document.getElementById('ovpnAuthUsername').value = '';
+    document.getElementById('ovpnAuthPassword').value = '';
+    const err = document.getElementById('ovpnAuthError');
+    if (err) err.style.display = 'none';
+    modal.style.display = 'flex';
+}
+
+function closeOvpnAuthModal() {
+    const modal = document.getElementById('ovpnAuthModal');
+    if (modal) modal.style.display = 'none';
+}
+
+function _showOvpnAuthError(msg) {
+    const err = document.getElementById('ovpnAuthError');
+    if (err) { err.textContent = msg; err.style.display = 'block'; }
+}
+
+async function _putProfileAuth(id, body) {
+    const res = await fetch(`/api/v1/openvpn/profiles/${encodeURIComponent(id)}/auth`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.message || '保存账号密码失败');
+    return data;
 }
 
 async function saveOvpnAuth() {
-    const username = (document.getElementById('ovpnUsername').value || '').trim();
-    const password = document.getElementById('ovpnPassword').value || '';
+    const id = document.getElementById('ovpnAuthProfileId').value;
+    const username = (document.getElementById('ovpnAuthUsername').value || '').trim();
+    const password = document.getElementById('ovpnAuthPassword').value || '';
     if (!username || !password) {
-        showToast('请填写 OpenVPN 用户名与密码', 'error');
+        _showOvpnAuthError('请同时填写用户名与密码；如需清除请点击「清除已保存账号密码」');
         return;
     }
     try {
-        const data = await _postOvpn({ username: username, password: password });
-        _applyOVPNResponse(data);
-        document.getElementById('ovpnPassword').value = '';
+        const data = await _putProfileAuth(id, { username: username, password: password });
+        if (data.status) _ovpnStatus = data.status;
+        closeOvpnAuthModal();
         renderOVPNStatus();
-        renderOVPNUploadStatus(data);
-        showToast('OpenVPN 账号密码已保存', 'success');
+        renderOVPNProfiles();
+        renderOVPNUploadStatus();
+        showToast(data.message || '账号密码已保存', 'success');
     } catch (e) {
-        showToast(e.message || '保存账号密码失败', 'error');
+        _showOvpnAuthError(e.message || '保存账号密码失败');
     }
 }
 
-async function deleteOvpn() {
-    if (!confirm('确定删除已上传的 .ovpn 配置吗？（账号密码文件保留）')) return;
+async function clearOvpnAuth() {
+    const id = document.getElementById('ovpnAuthProfileId').value;
+    if (!confirm('确定清除该配置项已保存的账号密码吗？')) return;
     try {
-        const res = await fetch('/api/v1/openvpn/ovpn', { method: 'DELETE' });
+        const data = await _putProfileAuth(id, { clear_auth: true });
+        if (data.status) _ovpnStatus = data.status;
+        closeOvpnAuthModal();
+        renderOVPNStatus();
+        renderOVPNProfiles();
+        renderOVPNUploadStatus();
+        showToast(data.message || '账号密码已清除', 'success');
+    } catch (e) {
+        _showOvpnAuthError(e.message || '清除账号密码失败');
+    }
+}
+
+async function deleteOvpnProfile(id) {
+    const p = _ovpnProfiles().find(x => x.id === id);
+    const name = p ? (p.name || p.id) : id;
+    if (!confirm(`确定删除配置项「${name}」吗？（若正在连接会先断开并清理分流规则）`)) return;
+    try {
+        const res = await fetch(`/api/v1/openvpn/profiles/${encodeURIComponent(id)}`, { method: 'DELETE' });
         const data = await res.json();
         if (!res.ok) {
             showToast(data.message || '删除失败', 'error');
             return;
         }
-        await loadOpenVPN();
-        showToast(data.message || '已删除 .ovpn 配置', 'success');
+        if (data.status) _ovpnStatus = data.status;
+        if (_ovpnSelectedId === id) _ovpnSelectedId = '';
+        _ovpnSyncSelectedProfile();
+        renderOVPNStatus();
+        renderOVPNProfiles();
+        renderOVPNUploadStatus();
+        showToast(data.message || '已删除配置项', 'success');
     } catch (e) {
         showToast('删除失败：' + (e.message || '网络错误'), 'error');
     }
@@ -419,6 +676,7 @@ async function submitOpenVPNRule(event) {
         closeOpenVPNRuleModal();
         renderOVPNRules();
         renderOVPNStatus();
+        renderOVPNProfiles();
         renderOVPNUploadStatus(data);
         showToast('VPN 分流规则已保存', 'success');
     } catch (e) {
@@ -449,6 +707,7 @@ async function deleteOpenVPNRule(idx) {
         _applyOVPNResponse(data);
         renderOVPNRules();
         renderOVPNStatus();
+        renderOVPNProfiles();
         renderOVPNUploadStatus(data);
         showToast('VPN 分流规则已删除', 'success');
     } catch (e) {

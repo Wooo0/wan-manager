@@ -33,7 +33,7 @@
 - **域名分流**：规则可配置域名列表，通过 dnsmasq 把解析 IP 自动灌入对应 ipset
 - **代理节点固定选路**：读取 ShellClash `config.yaml`，解析全部节点 IP 并固定走质量最好的 WAN，定时自动同步
 - **静态路由**：独立「静态路由」页面，系统路由表展示内核主路由表与 OpenWrt `/etc/config/network` 配置（类型区分默认路由 / 直连路由 / 静态路由 / 配置路由）；支持自定义静态路由（持久化到 `routing.toml`，独立生效，`ip route replace/del` 自动下发与清理）
-- **OpenVPN 客户端（可选插件）**：默认不内置 OpenVPN 二进制，首次启用时从 OpenWrt 官方软件源（含国内镜像）下载 `openvpn-openssl` 与 `liblzo2` 的 `.ipk` 并做 sha256 校验、解包到 `<可执行文件目录>/openvpn/`（无需自行编译；亦支持 `download_url` 自定义地址）；支持规则分流（源设备 MAC / 源 IP / 目标 IP / 域名）与全局模式，独立路由表 + fwmark 优先于 WAN 分流；可选阻断转发 IPv6 防止泄漏；`.ovpn` 私钥仅保存在路由器本地（0600），接口不回显
+- **OpenVPN 客户端（可选插件）**：默认不内置 OpenVPN 二进制，首次启用时从 OpenWrt 官方软件源（含国内镜像）下载 `openvpn-openssl` 与 `liblzo2` 的 `.ipk` 并做 sha256 校验、解包到 `<可执行文件目录>/openvpn/`（无需自行编译；亦支持 `download_url` 自定义地址）；支持多 `.ovpn`/多 `<connection>` 配置项聚合展示、单配置账号密码与连接/断开（同一时间仅一个在线）；支持规则分流（源设备 MAC / 源 IP / 目标 IP / 域名）与全局模式，独立路由表 + fwmark 优先于 WAN 分流；可选阻断转发 IPv6 防止泄漏；`.ovpn` 私钥仅保存在路由器本地（0600），接口不回显
 
 ### 可靠性
 - **WAN 故障联动**：每 10s 探测各 WAN 网关，主出口故障自动切换到备出口
@@ -182,7 +182,8 @@ wan-manager.sh update    # 升级到最新版本
 ## 🔐 OpenVPN 客户端（可选插件）
 
 - **插件形态**：主程序不内置 OpenVPN。`OpenVPN` 页面点击「安装插件」后，优先从 OpenWrt 官方软件源（`downloads.openwrt.org`，不可用时尝试 `mirrors.aliyun.com/openwrt`）下载 `openvpn-openssl` 与 `liblzo2` 的 `.ipk` 安装包（候选：22.03.7 的 OpenVPN 2.5.8、21.02.7 的 2.5.3、19.07.10 的 2.4.11，架构 `aarch64_cortex-a53`），按硬编码的官方 sha256 校验后由 Go 纯标准库解包：`openvpn` 安装到 `<可执行文件目录>/openvpn/bin/openvpn`，`liblzo2.so.2` 安装到 `<可执行文件目录>/openvpn/lib/`，启动时通过 `LD_LIBRARY_PATH` 加载（依赖系统已有的 OpenSSL 1.1.1，即 OpenWrt 18.06–22.03 的 `libopenssl1.1`）。如需自定义来源，可在 `routing.toml` 的 `[openvpn]` 设置 `download_url`（tar.gz 插件包及配套 `<url>.sha256`，内含 `openvpn` 可执行文件），校验后解压到同一位置。插件已安装的来源会在面板「OpenVPN」页显示。
-- **数据位置**：`.ovpn` 保存为 `<可执行文件目录>/openvpn/client.ovpn`（0600），账号密码保存为 `auth.txt`（0600），运行时配置 `runtime.ovpn` 仅保存在本地；在路由器上即位于 USB 安装目录（如 `/mnt/usb-11e10c9b/mntusb/wan-manager/openvpn/`）。API 只返回不含私钥的解析信息。
+- **数据位置**：每个配置项独立保存在 `<可执行文件目录>/openvpn/profiles/<id>/`（`client.ovpn`、`auth.txt`、`runtime.ovpn` 均 0600）；旧版单文件 `<可执行文件目录>/openvpn/client.ovpn` 会作为「默认配置（旧版）」兼容展示。在路由器上即位于 USB 安装目录（如 `/mnt/usb-11e10c9b/mntusb/wan-manager/openvpn/`）。API 只返回不含私钥的解析信息。
+- **多配置项管理**：可一次上传多个 `.ovpn` 文件；单个文件内含多个 `<connection>` 块时自动拆分为多个配置项，页面聚合展示。每个配置项可独立编辑账号密码、单独连接/断开；同一时间仅允许一个配置项在线，连接新配置项会自动断开原连接并重建分流规则。
 - **分流方式**：程序接管分流——生成运行时配置时强制 `route-nopull` 并剥离 `redirect-gateway`、`route`、`up/down` 脚本等指令；使用 fwmark `0x300` 与独立路由表（默认 102）将命中流量导向 `tun` 设备，未连接时该表为 `unreachable` 防止回落主表泄漏；同时添加 NAT/转发规则，并可固定服务端 `/32` 路由走指定底层 WAN。
 - **规则匹配**：`split` 模式支持源设备 MAC、源 IP/CIDR、目标 IP/CIDR、域名（dnsmasq 需配置 `dnsmasq_conf_dir` 并放在 `routing.toml` 顶层）；`global` 模式匹配整个 LAN 接口转发流量。可通过 `block_ipv6` 在连接期间阻断转发 IPv6，避免公网 IPv6 绕过 VPN。
 - **与 ShellClash 共存**：不占用其路由表（200/201/2022）；若 ShellClash 启用 TUN 模式（utun）可能优先拦截流量，请按需调整或关闭其透明代理。
@@ -203,9 +204,14 @@ wan-manager.sh update    # 升级到最新版本
 | `GET /game-library` | 可用游戏规则库列表 |
 | `GET/POST /proxy-nodes` | 代理节点选路状态 / 手动同步 |
 | `GET/POST/PUT/DELETE /static-routes` | 系统路由表（默认/直连/静态/配置）展示 / 自定义静态路由管理 |
-| `GET/PUT /openvpn` | OpenVPN 插件/连接状态、配置与分流规则管理 |
+| `GET/PUT /openvpn` | OpenVPN 插件/连接状态、配置项列表与分流规则管理 |
 | `POST /openvpn/install` | 下载安装 OpenVPN 插件（OpenWrt 软件源 `.ipk` 或自定义 `download_url`，均做 sha256 校验） |
-| `POST/DELETE /openvpn/ovpn` | 上传/删除 `.ovpn`（可附带账号密码；接口不回显私钥） |
+| `GET/POST /openvpn/profiles` | 查看全部配置项状态 / 上传 `.ovpn` 生成或更新配置项（多 `<connection>` 自动拆分） |
+| `DELETE /openvpn/profiles/{id}` | 删除配置项（活动项会先断开并清理分流规则） |
+| `PUT /openvpn/profiles/{id}/auth` | 编辑该配置项的用户名密码（`{username,password}` 或 `{clear_auth:true}`） |
+| `POST /openvpn/profiles/{id}/connect` | 连接该配置项（同一时间仅一个在线，自动切换） |
+| `POST /openvpn/profiles/{id}/disconnect` | 断开该配置项连接 |
+| `POST/DELETE /openvpn/ovpn` | 兼容旧版：上传/删除数据目录根下的单份 `.ovpn`（接口不回显私钥） |
 | `POST /auth/login` | 账号密码登录换取会话 token |
 | `GET /events` | SSE 实时事件推送 |
 

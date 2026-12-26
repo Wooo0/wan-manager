@@ -449,6 +449,8 @@ func (h *APIHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/openvpn", h.authMiddleware(h.handleOpenVPN))
 	mux.HandleFunc("/api/v1/openvpn/install", h.authMiddleware(h.handleOpenVPNInstall))
 	mux.HandleFunc("/api/v1/openvpn/ovpn", h.authMiddleware(h.handleOpenVPNOvpn))
+	mux.HandleFunc("/api/v1/openvpn/profiles", h.authMiddleware(h.handleOpenVPNProfiles))
+	mux.HandleFunc("/api/v1/openvpn/profiles/", h.authMiddleware(h.handleOpenVPNProfileItem))
 	mux.HandleFunc("/api/v1/security", h.authMiddleware(h.handleSecurity))
 	mux.HandleFunc("/api/v1/events", h.authMiddleware(h.handleEvents))
 	mux.HandleFunc("/api/v1/wan/latency", h.authMiddleware(h.handleWANLatency))

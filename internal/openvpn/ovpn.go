@@ -313,8 +313,8 @@ func EnsureDataDir(dataDir string) error {
 	return nil
 }
 
-// SaveOvpn 校验并保存上传的 .ovpn 内容（0600），返回不包含密钥的解析信息。
-func SaveOvpn(dataDir, content string) (Info, error) {
+// validateOvpnContent 校验 .ovpn 内容并返回解析信息（不落盘）。
+func validateOvpnContent(content string) (Info, error) {
 	content = strings.ReplaceAll(content, "\r\n", "\n")
 	if strings.TrimSpace(content) == "" {
 		return Info{}, fmt.Errorf(".ovpn 内容不能为空")
@@ -328,6 +328,16 @@ func SaveOvpn(dataDir, content string) (Info, error) {
 	}
 	if strings.HasPrefix(strings.ToLower(info.Dev), "tap") {
 		return Info{}, fmt.Errorf("仅支持 tun 模式（当前配置 dev %s）", info.Dev)
+	}
+	return info, nil
+}
+
+// SaveOvpn 校验并保存上传的 .ovpn 内容（0600），返回不包含密钥的解析信息。
+func SaveOvpn(dataDir, content string) (Info, error) {
+	content = strings.ReplaceAll(content, "\r\n", "\n")
+	info, err := validateOvpnContent(content)
+	if err != nil {
+		return Info{}, err
 	}
 	if err := EnsureDataDir(dataDir); err != nil {
 		return Info{}, err
