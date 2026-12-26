@@ -141,11 +141,13 @@ func (m *Manager) setupVPNRulesLocked(cfg openvpn.Config) {
 				log.Printf("添加 OpenVPN 源 IP 分流规则失败: %v", err)
 			}
 		}
-		if len(dsts) > 0 {
+		if len(dsts) > 0 || hasEnabledVPNDomains(cfg.Rules) {
+			// 仅有域名规则时 dsts 为空，但 dnsmasq 会把解析结果动态灌入 vpn_dst，
+			// 必须始终下发匹配 vpn_dst 的 MARK 规则，否则纯域名规则不会生效。
 			cmd := fmt.Sprintf("iptables -t mangle -A %s -i %s -m set --match-set %s dst -j MARK --set-mark %d %s",
 				vpnChain, lan, vpnDstSet, vpnFWMark, commentArg("openvpn_dst"))
 			if err := m.runCmd("sh", "-c", cmd); err != nil {
-				log.Printf("添加 OpenVPN 目标 IP 分流规则失败: %v", err)
+				log.Printf("添加 OpenVPN 目标 IP/域名分流规则失败: %v", err)
 			}
 		}
 	}
@@ -257,6 +259,21 @@ func (m *Manager) resolveVPNServerIPv4(info openvpn.Info) string {
 		}
 	}
 	return ""
+}
+
+// hasEnabledVPNDomains 是否存在任一启用的域名规则（域名由 dnsmasq 动态灌入 vpn_dst）。
+func hasEnabledVPNDomains(rules []openvpn.Rule) bool {
+	for _, r := range rules {
+		if !r.Enabled {
+			continue
+		}
+		for _, d := range r.Domains {
+			if strings.TrimSpace(d) != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // collectVPNRuleEntries 汇总所有启用规则中的 MAC / 源 CIDR / 目标 CIDR（去重）。

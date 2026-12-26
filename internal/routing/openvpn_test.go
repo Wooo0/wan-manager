@@ -219,6 +219,38 @@ func TestOpenVPNDomainDNSMasq(t *testing.T) {
 	}
 }
 
+func TestOpenVPNDomainOnlyRuleMarksDstSet(t *testing.T) {
+	// 仅填写目标域名的规则：dnsmasq 会把解析结果灌入 vpn_dst，
+	// 即使没有目标 IP/CIDR 也必须下发匹配 vpn_dst 的 MARK 规则
+	vpnCfg := openvpn.DefaultConfig()
+	vpnCfg.Enabled = true
+	vpnCfg.Mode = openvpn.ModeSplit
+	vpnCfg.Rules = []openvpn.Rule{{Name: "cddyjy.com", Enabled: true, Domains: []string{"cddyjy.com"}}}
+	m := buildVPNTestManager(t, vpnCfg)
+	m.mu.Lock()
+	m.applyVPNLocked()
+	cmds := joinedCmds(m)
+	m.mu.Unlock()
+	want := "--match-set vpn_dst dst -j MARK --set-mark 768"
+	if !strings.Contains(cmds, want) {
+		t.Errorf("纯域名规则缺少目标集合 MARK 规则 %q\n实际命令:\n%s", want, cmds)
+	}
+
+	// 规则被禁用时不应下发
+	disabledCfg := openvpn.DefaultConfig()
+	disabledCfg.Enabled = true
+	disabledCfg.Mode = openvpn.ModeSplit
+	disabledCfg.Rules = []openvpn.Rule{{Name: "off", Enabled: false, Domains: []string{"off.example"}}}
+	m2 := buildVPNTestManager(t, disabledCfg)
+	m2.mu.Lock()
+	m2.applyVPNLocked()
+	cmds2 := joinedCmds(m2)
+	m2.mu.Unlock()
+	if strings.Contains(cmds2, want) {
+		t.Errorf("禁用的域名规则不应下发 MARK 规则:\n%s", cmds2)
+	}
+}
+
 func TestOpenVPNConfigRoundTripAndCopy(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "routing.toml")
