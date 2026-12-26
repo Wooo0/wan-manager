@@ -854,42 +854,56 @@
                     dl.innerHTML = Array.from(devs).map(d => `<option value="${escapeHtml(d)}"></option>`).join('');
                 }
 
-                const sourceLabel = function (s) {
-                    if (s === 'network') return 'OpenWrt 配置';
-                    if (s === 'network6') return 'OpenWrt 配置(v6)';
-                    if (s === 'kernel') return '内核路由表';
-                    return s || '-';
+                const kindLabel = function (r) {
+                    switch (r.kind) {
+                        case 'config':
+                            return '<span style="color: var(--warning);">静态路由（配置）</span>';
+                        case 'static':
+                            return '<span style="color: var(--warning);">静态路由</span>';
+                        case 'default':
+                            return '<span style="color: var(--accent);">默认路由</span>';
+                        case 'connected':
+                            return '<span style="color: var(--text-muted);">直连路由</span>';
+                    }
+                    if (r.source === 'network' || r.source === 'network6') return '静态路由（配置）';
+                    return '静态路由';
                 };
                 const sysDiv = document.getElementById('systemStaticRoutes');
                 const system = data.system || [];
                 if (system.length === 0) {
-                    sysDiv.innerHTML = '<div class="empty-state">未检测到系统静态路由</div>';
+                    sysDiv.innerHTML = '<div class="empty-state">未获取到系统路由表路由</div>';
                 } else {
                     sysDiv.innerHTML = `
                         <table class="rule-table">
                             <thead>
                                 <tr>
+                                    <th>类型</th>
                                     <th>名称</th>
                                     <th>目标网段</th>
                                     <th>网关</th>
                                     <th>出接口</th>
                                     <th>跃点</th>
-                                    <th>来源</th>
                                     <th>状态</th>
                                 </tr>
                             </thead>
                             <tbody>
-                                ${system.map(r => `
+                                ${system.map(r => {
+                                    const isConfig = r.source === 'network' || r.source === 'network6';
+                                    const statusHtml = r.enabled === false
+                                        ? '<span style="color: var(--text-muted);">已禁用</span>'
+                                        : (isConfig ? '<span style="color: var(--success);">已启用</span>' : '<span style="color: var(--success);">生效中</span>');
+                                    return `
                                     <tr>
+                                        <td>${kindLabel(r)}</td>
                                         <td>${escapeHtml(r.name || r.target || '-')}</td>
                                         <td style="font-family: monospace; font-size: 12px;">${escapeHtml(r.target || '-')}</td>
                                         <td style="font-family: monospace; font-size: 12px;">${escapeHtml(r.via || '-')}</td>
                                         <td style="font-family: monospace; font-size: 12px;">${escapeHtml(r.dev || '-')}</td>
                                         <td>${r.metric || '-'}</td>
-                                        <td>${escapeHtml(sourceLabel(r.source))}</td>
-                                        <td>${r.enabled ? '已启用' : '已禁用'}</td>
+                                        <td>${statusHtml}</td>
                                     </tr>
-                                `).join('')}
+                                `;
+                                }).join('')}
                             </tbody>
                         </table>
                     `;

@@ -29,6 +29,7 @@
             <button class="tab active" onclick="showPage('dashboard', this)">状态概览</button>
             <button class="tab" onclick="showPage('clients', this)">客户端</button>
             <button class="tab" onclick="showPage('routing', this)">分流规则</button>
+            <button class="tab" onclick="showPage('staticroutes', this); if (window.loadStaticRoutes) loadStaticRoutes();">静态路由</button>
             <button class="tab" onclick="showPage('openvpn', this); if (window.loadOpenVPN) loadOpenVPN();">OpenVPN</button>
         </div>
         
@@ -244,19 +245,21 @@
                 </div>
             </div>
 
-            <!-- 静态路由：系统静态路由只读展示 + 自定义静态路由管理 -->
-            <div class="card" style="margin-top: 20px;">
+        </div>
+
+        <div id="staticroutes" class="page">
+            <div class="card">
                 <div class="card-header">
                     <h2 class="card-title">静态路由</h2>
                     <button class="btn btn-primary" onclick="openStaticRouteModal()">添加静态路由</button>
                 </div>
                 <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 14px; line-height: 1.7;">
-                    系统静态路由来自 OpenWrt <code>/etc/config/network</code> 的 route 配置与内核主路由表（只读）。<br>
+                    系统路由表来自内核主路由表（默认路由、直连路由与内核静态路由）及 OpenWrt <code>/etc/config/network</code> 的 route 配置（只读），类型列区分来源。<br>
                     自定义静态路由保存到 <code>routing.toml</code> 并下发到系统主路由表，独立生效，无需开启策略路由开关。
                 </div>
 
                 <div class="routing-card" style="margin-bottom: 16px;">
-                    <div class="routing-card-title">系统静态路由</div>
+                    <div class="routing-card-title">系统路由表</div>
                     <div id="systemStaticRoutes">
                         <div class="loading">
                             <div class="spinner"></div>

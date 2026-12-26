@@ -99,7 +99,7 @@ config route6 'v6net'
 	if routes[2].Enabled {
 		t.Errorf("disabled 路由应标记为未启用: %+v", routes[2])
 	}
-	if routes[3].Target != "2001:db8::/32" || routes[3].Source != "network6" {
+	if routes[3].Target != "2001:db8::/32" || routes[3].Source != "network6" || routes[3].Kind != "config" {
 		t.Errorf("route6 解析不符: %+v", routes[3])
 	}
 }
@@ -112,14 +112,20 @@ func TestParseKernelStaticRoutes(t *testing.T) {
 local 127.0.0.0/8 dev lo table local proto kernel scope host src 127.0.0.1
 `
 	routes := parseKernelStaticRoutes(output)
-	if len(routes) != 2 {
-		t.Fatalf("期望解析出 2 条内核静态路由，得到 %d: %+v", len(routes), routes)
+	if len(routes) != 4 {
+		t.Fatalf("期望解析出 4 条内核路由（默认/直连/静态），得到 %d: %+v", len(routes), routes)
 	}
-	if routes[0].Target != "10.20.0.0/16" || routes[0].Via != "192.168.1.2" || routes[0].Dev != "eth0" || routes[0].Metric != 100 {
-		t.Errorf("第一条内核路由解析不符: %+v", routes[0])
+	if routes[0].Kind != "default" || routes[0].Target != "0.0.0.0/0" || routes[0].Name != "默认路由" || routes[0].Via != "192.168.1.1" || routes[0].Dev != "eth0" {
+		t.Errorf("默认路由解析不符: %+v", routes[0])
 	}
-	if routes[1].Target != "172.16.0.0/12" || routes[1].Proto != "static" || routes[1].Via != "" {
-		t.Errorf("第二条内核路由解析不符: %+v", routes[1])
+	if routes[1].Kind != "connected" || routes[1].Target != "192.168.1.0/24" || routes[1].Name != "直连路由" || routes[1].Proto != "kernel" {
+		t.Errorf("直连路由解析不符: %+v", routes[1])
+	}
+	if routes[2].Kind != "static" || routes[2].Target != "10.20.0.0/16" || routes[2].Via != "192.168.1.2" || routes[2].Dev != "eth0" || routes[2].Metric != 100 {
+		t.Errorf("静态路由解析不符: %+v", routes[2])
+	}
+	if routes[3].Kind != "static" || routes[3].Target != "172.16.0.0/12" || routes[3].Proto != "static" || routes[3].Via != "" {
+		t.Errorf("静态直连路由解析不符: %+v", routes[3])
 	}
 }
 

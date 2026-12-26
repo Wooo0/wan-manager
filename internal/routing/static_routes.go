@@ -24,8 +24,9 @@ type StaticRoute struct {
 	Enabled bool   `toml:"enabled" json:"enabled"` // 是否启用
 }
 
-// SystemStaticRoute 系统当前存在的静态路由（只读展示）：
-// 来源包括 OpenWrt /etc/config/network 的 config route 段与内核主路由表。
+// SystemStaticRoute 系统当前的路由条目（只读展示）：
+// 来源包括 OpenWrt /etc/config/network 的 config route 段与内核主路由表
+// （默认路由、直连路由与内核静态路由，用 Kind 区分）。
 type SystemStaticRoute struct {
 	Name    string `json:"name"`
 	Target  string `json:"target"`
@@ -34,7 +35,8 @@ type SystemStaticRoute struct {
 	Metric  int    `json:"metric,omitempty"`
 	Table   string `json:"table,omitempty"`
 	Proto   string `json:"proto,omitempty"`
-	Source  string `json:"source"` // network=OpenWrt 配置，kernel=内核路由表
+	Kind    string `json:"kind"`   // config=OpenWrt 静态配置，static=内核静态路由，default=默认路由，connected=直连路由
+	Source  string `json:"source"` // network=OpenWrt 配置，network6=OpenWrt v6 配置，kernel=内核路由表
 	Enabled bool   `json:"enabled"`
 	Raw     string `json:"raw,omitempty"`
 }
@@ -257,7 +259,26 @@ func ListSystemStaticRoutes() []SystemStaticRoute {
 		seen[key] = true
 		out = append(out, r)
 	}
+	// 展示顺序：OpenWrt 静态配置 -> 内核静态路由 -> 默认路由 -> 直连路由
+	sort.SliceStable(out, func(i, j int) bool {
+		return systemRouteKindOrder(out[i].Kind) < systemRouteKindOrder(out[j].Kind)
+	})
 	return out
+}
+
+func systemRouteKindOrder(kind string) int {
+	switch kind {
+	case "config":
+		return 0
+	case "static":
+		return 1
+	case "default":
+		return 2
+	case "connected":
+		return 3
+	default:
+		return 1
+	}
 }
 
 func systemRouteKey(r SystemStaticRoute) string {
@@ -342,6 +363,7 @@ func parseNetworkStaticRoutes(content string) []SystemStaticRoute {
 			Metric:  metric,
 			Table:   table,
 			Proto:   proto,
+			Kind:    "config",
 			Source:  src,
 			Enabled: !disabled,
 			Raw:     fmt.Sprintf("%s -> %s", target, firstNonEmpty(gateway, iface)),
@@ -432,7 +454,9 @@ func firstNonEmpty(a, b string) string {
 	return b
 }
 
-// parseKernelStaticRoutes 解析 `ip route show` 主路由表输出，过滤默认路由与内核自动生成的直连路由。
+// parseKernelStaticRoutes 解析 `ip route show` 主路由表输出：
+// 保留默认路由（default）、直连路由（proto kernel）与内核静态路由，并用 Kind 区分；
+// 过滤 local/broadcast/multicast 等非主路由表条目。
 func parseKernelStaticRoutes(output string) []SystemStaticRoute {
 	var out []SystemStaticRoute
 	for _, rawLine := range strings.Split(output, "\n") {
@@ -446,17 +470,24 @@ func parseKernelStaticRoutes(output string) []SystemStaticRoute {
 		}
 		target := fields[0]
 		switch target {
-		case "default", "local", "broadcast", "multicast", "anycast", "unreachable", "blackhole", "prohibit", "throw", "nat":
+		case "local", "broadcast", "multicast", "anycast", "unreachable", "blackhole", "prohibit", "throw", "nat":
 			continue
 		}
 		if strings.HasPrefix(target, "ff00:") || target == "ff00::/8" {
 			continue
 		}
 
+		kind := "static"
+		if target == "default" {
+			target = "0.0.0.0/0"
+			kind = "default"
+		}
+
 		r := SystemStaticRoute{
 			Name:    target,
 			Target:  target,
 			Source:  "kernel",
+			Kind:    kind,
 			Enabled: true,
 			Raw:     line,
 		}
@@ -489,9 +520,17 @@ func parseKernelStaticRoutes(output string) []SystemStaticRoute {
 				}
 			}
 		}
-		// proto kernel 是接口配置地址自动生成的直连路由，不算静态路由
-		if r.Proto == "kernel" {
-			continue
+		// proto kernel 是接口地址自动生成的直连路由
+		if r.Proto == "kernel" && r.Kind != "default" {
+			r.Kind = "connected"
+		}
+		switch r.Kind {
+		case "default":
+			r.Name = "默认路由"
+		case "connected":
+			r.Name = "直连路由"
+		default:
+			r.Name = r.Target
 		}
 		out = append(out, r)
 	}
