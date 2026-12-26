@@ -32,7 +32,7 @@
 - **运营商分流**：电信/联通/移动 IP 段自动加载（远程最新优先，离线回退内置快照），WAN↔ISP 映射启动时自动识别，可手动覆盖
 - **域名分流**：规则可配置域名列表，通过 dnsmasq 把解析 IP 自动灌入对应 ipset
 - **代理节点固定选路**：读取 ShellClash `config.yaml`，解析全部节点 IP 并固定走质量最好的 WAN，定时自动同步
-- **静态路由**：面板展示系统静态路由（OpenWrt `/etc/config/network` + 内核主路由表），并支持自定义静态路由（持久化到 `routing.toml`，`ip route replace/del` 自动下发与清理）
+- **静态路由**：独立「静态路由」页面，系统路由表展示内核主路由表与 OpenWrt `/etc/config/network` 配置（类型区分默认路由 / 直连路由 / 静态路由 / 配置路由）；支持自定义静态路由（持久化到 `routing.toml`，独立生效，`ip route replace/del` 自动下发与清理）
 - **OpenVPN 客户端（可选插件）**：默认不内置 OpenVPN 二进制，首次启用时从 OpenWrt 官方软件源（含国内镜像）下载 `openvpn-openssl` 与 `liblzo2` 的 `.ipk` 并做 sha256 校验、解包到 `<可执行文件目录>/openvpn/`（无需自行编译；亦支持 `download_url` 自定义地址）；支持规则分流（源设备 MAC / 源 IP / 目标 IP / 域名）与全局模式，独立路由表 + fwmark 优先于 WAN 分流；可选阻断转发 IPv6 防止泄漏；`.ovpn` 私钥仅保存在路由器本地（0600），接口不回显
 
 ### 可靠性
@@ -202,7 +202,7 @@ wan-manager.sh update    # 升级到最新版本
 | `GET /routing/hits` | 规则命中统计 |
 | `GET /game-library` | 可用游戏规则库列表 |
 | `GET/POST /proxy-nodes` | 代理节点选路状态 / 手动同步 |
-| `GET/POST/PUT/DELETE /static-routes` | 系统静态路由展示 / 自定义静态路由管理 |
+| `GET/POST/PUT/DELETE /static-routes` | 系统路由表（默认/直连/静态/配置）展示 / 自定义静态路由管理 |
 | `GET/PUT /openvpn` | OpenVPN 插件/连接状态、配置与分流规则管理 |
 | `POST /openvpn/install` | 下载安装 OpenVPN 插件（OpenWrt 软件源 `.ipk` 或自定义 `download_url`，均做 sha256 校验） |
 | `POST/DELETE /openvpn/ovpn` | 上传/删除 `.ovpn`（可附带账号密码；接口不回显私钥） |
