@@ -603,7 +603,7 @@
 {{JS_OPENVPN}}
     <!-- 安全设置弹窗（需登录后可见） -->
     <div id="securityModal" class="modal-overlay" style="display: none;">
-        <div class="modal" style="max-width: 440px;">
+        <div class="modal" style="max-width: 500px; max-height: 88vh; overflow-y: auto;">
             <div class="modal-header">
                 <h3 class="modal-title">账号与安全设置</h3>
                 <button class="modal-close" onclick="closeSecurityModal()">&times;</button>
@@ -638,6 +638,28 @@
                             <input type="checkbox" id="securityClearToken"> 清除 token
                         </label>
                     </div>
+                </div>
+                <div class="form-group" style="border-top: 1px solid var(--border); padding-top: 14px;">
+                    <label class="form-label">API 密钥（脚本 / HA 采集器等第三方访问）</label>
+                    <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 8px;">
+                        每把密钥可单独限制来源 IP，默认只读（仅 GET/HEAD）；请求时带 <code>Authorization: Bearer &lt;密钥&gt;</code>。
+                    </div>
+                    <div id="securityApiKeysList" style="font-size: 12px; margin-bottom: 10px;"></div>
+                    <div style="display: flex; gap: 6px; margin-bottom: 8px;">
+                        <input type="text" class="form-input" id="securityApiKeyName" placeholder="名称，如 ha-netops" maxlength="40" style="flex: 1;">
+                        <input type="text" class="form-input" id="securityApiKeyIP" placeholder="允许 IP/CIDR，留空不限" style="flex: 1.5;">
+                    </div>
+                    <div style="display: flex; justify-content: space-between; align-items: center;">
+                        <label style="font-size: 12px; color: var(--text-muted); display: flex; align-items: center; gap: 4px;">
+                            <input type="checkbox" id="securityApiKeyRW"> 允许写操作
+                        </label>
+                        <button type="button" class="btn btn-secondary" style="padding: 4px 12px; font-size: 12px;" id="securityApiKeyCreateBtn" onclick="createApiKey()">生成密钥</button>
+                    </div>
+                    <div id="securityApiKeyResult" style="display: none; margin-top: 10px; font-size: 12px; color: var(--text-muted);">
+                        新密钥（仅显示一次，请立即复制保存）：
+                        <input type="text" class="form-input" id="securityApiKeyToken" readonly onclick="this.select()" style="margin-top: 4px; font-family: monospace;">
+                    </div>
+                    <div id="securityApiKeyError" style="color: #ef5350; font-size: 12px; margin-top: 6px; display: none;"></div>
                 </div>
                 <div id="securityError" style="color: #ef5350; font-size: 12px; margin-bottom: 8px; display: none;"></div>
                 <div class="modal-footer">

@@ -177,7 +177,7 @@ func main() {
 
 	mux := http.NewServeMux()
 	apiHandler := api.NewAPIHandler(wanCollector, clientCollector, routingManager, version, *routingConfigPath, *configPath,
-		cfg.Server.EnableLogin, cfg.Server.Token, cfg.Server.Username, cfg.Server.Password, cfg.Server.SessionTTL)
+		cfg.Server.EnableLogin, cfg.Server.Token, cfg.Server.Username, cfg.Server.Password, cfg.Server.SessionTTL, cfg.Server.APIKeys...)
 	apiHandler.RegisterRoutes(mux)
 
 	server := &http.Server{

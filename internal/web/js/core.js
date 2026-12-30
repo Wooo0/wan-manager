@@ -274,6 +274,13 @@
                 st.textContent = d.has_token ? '当前：已设置' : '当前：未设置';
                 document.getElementById('securityLoginDesc').textContent = d.enable_login ? '已启用，未初始化时自动引导设置' : '已关闭，仅用静态 token 或完全开放';
                 document.getElementById('securityError').style.display = 'none';
+                document.getElementById('securityApiKeyName').value = '';
+                document.getElementById('securityApiKeyIP').value = '';
+                document.getElementById('securityApiKeyRW').checked = false;
+                document.getElementById('securityApiKeyResult').style.display = 'none';
+                const kerr = document.getElementById('securityApiKeyError');
+                if (kerr) kerr.style.display = 'none';
+                renderSecurityApiKeys(d.api_keys || []);
                 m.style.display = 'flex';
             } catch (e) {
                 showToast('加载安全设置失败', 'error');
@@ -329,6 +336,95 @@
             }).finally(() => {
                 if (btn) btn.disabled = false;
             });
+        }
+
+        // ---- 专用 API 密钥管理（限制来源 IP、默认只读）----
+
+        function renderSecurityApiKeys(keys) {
+            const box = document.getElementById('securityApiKeysList');
+            if (!box) return;
+            box.innerHTML = '';
+            if (!keys || !keys.length) {
+                const empty = document.createElement('div');
+                empty.style.cssText = 'color: var(--text-muted);';
+                empty.textContent = '暂无 API 密钥';
+                box.appendChild(empty);
+                return;
+            }
+            keys.forEach(k => {
+                const row = document.createElement('div');
+                row.style.cssText = 'display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 0; border-bottom: 1px dashed var(--border);';
+                const info = document.createElement('div');
+                info.style.cssText = 'min-width: 0; flex: 1;';
+                const name = document.createElement('div');
+                name.style.cssText = 'font-size: 12px; color: var(--text-primary); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;';
+                name.textContent = k.name || '(未命名)';
+                const meta = document.createElement('div');
+                meta.style.cssText = 'font-size: 11px; color: var(--text-muted);';
+                meta.textContent = 'IP: ' + (k.allow_ip || '不限') + ' · ' + (k.read_write ? '读写' : '只读');
+                info.appendChild(name);
+                info.appendChild(meta);
+                const del = document.createElement('button');
+                del.type = 'button';
+                del.className = 'btn btn-secondary';
+                del.style.cssText = 'padding: 2px 10px; font-size: 11px; flex-shrink: 0;';
+                del.textContent = '删除';
+                del.onclick = () => deleteApiKey(k.name);
+                row.appendChild(info);
+                row.appendChild(del);
+                box.appendChild(row);
+            });
+        }
+
+        function refreshSecurityApiKeys() {
+            return fetch('/api/v1/security/api-keys').then(r => r.json()).then(d => {
+                renderSecurityApiKeys(d.api_keys || []);
+            }).catch(() => {});
+        }
+
+        function createApiKey() {
+            const err = document.getElementById('securityApiKeyError');
+            const btn = document.getElementById('securityApiKeyCreateBtn');
+            if (err) err.style.display = 'none';
+            const name = document.getElementById('securityApiKeyName').value.trim();
+            const allowIP = document.getElementById('securityApiKeyIP').value.trim();
+            const rw = document.getElementById('securityApiKeyRW').checked;
+            if (!name) { err.textContent = '请填写密钥名称'; err.style.display = 'block'; return; }
+            if (btn) btn.disabled = true;
+            fetch('/api/v1/security/api-keys', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ name: name, allow_ip: allowIP, read_write: rw })
+            }).then(async res => ({ ok: res.ok, data: await res.json() })).then(({ ok, data }) => {
+                if (!ok) { err.textContent = data.message || '生成失败'; err.style.display = 'block'; return; }
+                const key = data.api_key || {};
+                document.getElementById('securityApiKeyToken').value = key.token || '';
+                document.getElementById('securityApiKeyResult').style.display = 'block';
+                document.getElementById('securityApiKeyName').value = '';
+                document.getElementById('securityApiKeyIP').value = '';
+                document.getElementById('securityApiKeyRW').checked = false;
+                showToast('API 密钥已创建', 'success');
+                return refreshSecurityApiKeys();
+            }).catch(() => {
+                err.textContent = '网络错误，请重试'; err.style.display = 'block';
+            }).finally(() => {
+                if (btn) btn.disabled = false;
+            });
+        }
+
+        function deleteApiKey(name) {
+            if (!confirm('确定删除 API 密钥「' + name + '」？使用该密钥的客户端将立即失效。')) return;
+            const err = document.getElementById('securityApiKeyError');
+            if (err) err.style.display = 'none';
+            fetch('/api/v1/security/api-keys/' + encodeURIComponent(name), { method: 'DELETE' })
+                .then(async res => ({ ok: res.ok, data: await res.json() }))
+                .then(({ ok, data }) => {
+                    if (!ok) { if (err) { err.textContent = data.message || '删除失败'; err.style.display = 'block'; } return; }
+                    showToast('API 密钥已删除', 'success');
+                    return refreshSecurityApiKeys();
+                }).catch(() => {
+                    if (err) { err.textContent = '网络错误，请重试'; err.style.display = 'block'; }
+                });
         }
 
 

@@ -2,10 +2,12 @@ package api
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -37,6 +39,8 @@ type APIHandler struct {
 	sessionTTL      time.Duration
 	sessions        map[string]time.Time // 会话 token -> 过期时间（内存态，重启失效）
 	sessionsMu      sync.Mutex
+	apiKeys         []config.APIKeyConfig // 专用 API 密钥（可按来源 IP 限制、默认只读）
+	apiKeysMu       sync.RWMutex
 }
 
 // SummaryResponse 汇总响应
@@ -68,7 +72,7 @@ func (h *APIHandler) reloadAndSave(cfg *routing.RoutingConfig) error {
 }
 
 // NewAPIHandler 创建 API 处理器
-func NewAPIHandler(wc *collector.WANCollector, cc *collector.ClientCollector, rm *routing.Manager, version string, routingCfgPath string, configPath string, enableLogin bool, token string, username string, password string, sessionTTL int) *APIHandler {
+func NewAPIHandler(wc *collector.WANCollector, cc *collector.ClientCollector, rm *routing.Manager, version string, routingCfgPath string, configPath string, enableLogin bool, token string, username string, password string, sessionTTL int, apiKeys ...config.APIKeyConfig) *APIHandler {
 	if sessionTTL <= 0 {
 		sessionTTL = 86400 // 默认 24 小时
 	}
@@ -85,6 +89,7 @@ func NewAPIHandler(wc *collector.WANCollector, cc *collector.ClientCollector, rm
 		password:        password,
 		sessionTTL:      time.Duration(sessionTTL) * time.Second,
 		sessions:        make(map[string]time.Time),
+		apiKeys:         apiKeys,
 	}
 }
 
@@ -95,13 +100,33 @@ func (h *APIHandler) loginConfigured() bool {
 
 // authEnabled 是否配置了任意一种鉴权。
 func (h *APIHandler) authEnabled() bool {
-	return h.token != "" || h.loginConfigured()
+	return h.token != "" || h.loginConfigured() || len(h.activeAPIKeys()) > 0
+}
+
+// activeAPIKeys 返回 token 非空的专用密钥。
+func (h *APIHandler) activeAPIKeys() []config.APIKeyConfig {
+	h.apiKeysMu.RLock()
+	defer h.apiKeysMu.RUnlock()
+	keys := make([]config.APIKeyConfig, 0, len(h.apiKeys))
+	for _, k := range h.apiKeys {
+		if strings.TrimSpace(k.Token) != "" {
+			keys = append(keys, k)
+		}
+	}
+	return keys
+}
+
+// setAPIKeys 替换内存中的专用密钥列表（管理接口保存配置后调用）。
+func (h *APIHandler) setAPIKeys(keys []config.APIKeyConfig) {
+	h.apiKeysMu.Lock()
+	h.apiKeys = keys
+	h.apiKeysMu.Unlock()
 }
 
 // needsSetup 是否处于"未初始化"状态：账号密码登录开启、但任何凭据都没配置，
 // 需要引导首次设置。enable_login=false（用户显式关闭登录）时不引导。
 func (h *APIHandler) needsSetup() bool {
-	return h.enableLogin && h.token == "" && h.username == "" && h.password == ""
+	return h.enableLogin && h.token == "" && h.username == "" && h.password == "" && len(h.activeAPIKeys()) == 0
 }
 
 // authMode 返回当前鉴权模式（供前端决定弹登录框还是输 token）。
@@ -154,6 +179,106 @@ func extractCredential(r *http.Request) string {
 	return r.URL.Query().Get("token")
 }
 
+// matchAPIKey 用常量时间比较查找匹配的专用密钥。
+func (h *APIHandler) matchAPIKey(provided string) (config.APIKeyConfig, bool) {
+	if provided == "" {
+		return config.APIKeyConfig{}, false
+	}
+	for _, k := range h.activeAPIKeys() {
+		if subtle.ConstantTimeCompare([]byte(provided), []byte(strings.TrimSpace(k.Token))) == 1 {
+			return k, true
+		}
+	}
+	return config.APIKeyConfig{}, false
+}
+
+// clientIP 取请求来源 IP（TCP 对端，不信任可伪造的转发头）。
+func clientIP(r *http.Request) string {
+	if host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr)); err == nil {
+		return host
+	}
+	return strings.TrimSpace(r.RemoteAddr)
+}
+
+// apiKeyIPAllowed 校验来源 IP 是否在密钥的 allow_ip 列表内（单 IP 或 CIDR，逗号分隔；空=不限）。
+func apiKeyIPAllowed(key config.APIKeyConfig, ip string) bool {
+	allow := strings.TrimSpace(key.AllowIP)
+	if allow == "" {
+		return true
+	}
+	addr := net.ParseIP(ip)
+	if addr == nil {
+		return false
+	}
+	for _, item := range strings.Split(allow, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		if strings.Contains(item, "/") {
+			if _, cidr, err := net.ParseCIDR(item); err == nil && cidr.Contains(addr) {
+				return true
+			}
+			continue
+		}
+		if allowed := net.ParseIP(item); allowed != nil && allowed.Equal(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// apiKeysSummary 安全设置页展示用（不回显密钥本身）。
+func (h *APIHandler) apiKeysSummary() []map[string]interface{} {
+	keys := h.activeAPIKeys()
+	out := make([]map[string]interface{}, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, map[string]interface{}{
+			"name":       k.Name,
+			"allow_ip":   k.AllowIP,
+			"read_write": k.ReadWrite,
+		})
+	}
+	return out
+}
+
+// generateAPIKeyToken 生成 32 字节随机密钥（64 位十六进制）。
+func generateAPIKeyToken() (string, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+// validateAllowIP 校验 allow_ip 字段：逗号分隔的单 IP 或 CIDR；留空合法（不限来源）。
+// 返回规范化后的字符串（去空白、单空格分隔）与第一个非法项的报错。
+func validateAllowIP(s string) (string, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", nil
+	}
+	parts := make([]string, 0, 4)
+	for _, item := range strings.Split(s, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		if strings.Contains(item, "/") {
+			if _, _, err := net.ParseCIDR(item); err != nil {
+				return "", fmt.Errorf("allow_ip 中的网段无效: %s", item)
+			}
+		} else if net.ParseIP(item) == nil {
+			return "", fmt.Errorf("allow_ip 中的 IP 无效: %s", item)
+		}
+		parts = append(parts, item)
+	}
+	if len(parts) == 0 {
+		return "", nil
+	}
+	return strings.Join(parts, ","), nil
+}
+
 // authMiddleware 鉴权守卫：
 //   - 未初始化（无任何凭据）→ 业务接口返回 403 needs_setup，引导前端进入首次设置页；
 //   - 已配置任意鉴权 → 校验静态 token 或会话 token，否则 401；
@@ -175,6 +300,28 @@ func (h *APIHandler) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 		}
 		provided := extractCredential(r)
 		if h.token != "" && provided == h.token {
+			next(w, r)
+			return
+		}
+		if key, ok := h.matchAPIKey(provided); ok {
+			if !apiKeyIPAllowed(key, clientIP(r)) {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusForbidden)
+				json.NewEncoder(w).Encode(map[string]interface{}{
+					"message": "来源 IP 不在该密钥的允许列表内",
+					"code":    "ip_not_allowed",
+				})
+				return
+			}
+			if !key.ReadWrite && r.Method != http.MethodGet && r.Method != http.MethodHead {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusForbidden)
+				json.NewEncoder(w).Encode(map[string]interface{}{
+					"message": "该密钥为只读密钥，仅允许 GET/HEAD",
+					"code":    "read_only_key",
+				})
+				return
+			}
 			next(w, r)
 			return
 		}
@@ -336,6 +483,7 @@ func (h *APIHandler) handleSecurity(w http.ResponseWriter, r *http.Request) {
 			"username":     h.username,
 			"has_token":    h.token != "",
 			"session_ttl":  int(h.sessionTTL.Seconds()),
+			"api_keys":     h.apiKeysSummary(),
 		})
 		return
 	case http.MethodPost:
@@ -420,6 +568,135 @@ func (h *APIHandler) handleSecurity(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleSecurityAPIKeys 管理专用 API 密钥（列表 / 新建）。
+// GET 只返回摘要；POST 创建并仅本次返回明文密钥（写入 config.toml 的 [[server.api_keys]]，立即生效）。
+func (h *APIHandler) handleSecurityAPIKeys(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	switch r.Method {
+	case http.MethodGet:
+		json.NewEncoder(w).Encode(map[string]interface{}{"api_keys": h.apiKeysSummary()})
+		return
+	case http.MethodPost:
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req struct {
+		Name      string `json:"name"`
+		AllowIP   string `json:"allow_ip"`
+		ReadWrite bool   `json:"read_write"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"message": "请求格式错误"})
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"message": "请填写密钥名称"})
+		return
+	}
+	if len(name) > 40 {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"message": "密钥名称最多 40 个字符"})
+		return
+	}
+	allowIP, err := validateAllowIP(req.AllowIP)
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"message": err.Error()})
+		return
+	}
+
+	cfg, err := config.Load(h.configPath)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"message": "读取配置失败: " + err.Error()})
+		return
+	}
+	for _, k := range cfg.Server.APIKeys {
+		if strings.EqualFold(strings.TrimSpace(k.Name), name) {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]string{"message": "密钥名称已存在: " + name})
+			return
+		}
+	}
+	token, err := generateAPIKeyToken()
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"message": "生成密钥失败"})
+		return
+	}
+	cfg.Server.APIKeys = append(cfg.Server.APIKeys, config.APIKeyConfig{
+		Name:      name,
+		Token:     token,
+		AllowIP:   allowIP,
+		ReadWrite: req.ReadWrite,
+	})
+	if err := config.SaveConfig(h.configPath, cfg); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"message": "保存配置失败: " + err.Error()})
+		return
+	}
+	h.setAPIKeys(cfg.Server.APIKeys)
+	log.Printf("已创建 API 密钥 %q（allow_ip=%q, read_write=%v）", name, allowIP, req.ReadWrite)
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"message": "API 密钥已创建",
+		"api_key": map[string]interface{}{
+			"name":       name,
+			"allow_ip":   allowIP,
+			"read_write": req.ReadWrite,
+			"token":      token, // 仅创建时返回一次
+		},
+	})
+}
+
+// handleSecurityAPIKeyItem 删除专用 API 密钥：DELETE /api/v1/security/api-keys/{name}。
+func (h *APIHandler) handleSecurityAPIKeyItem(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if r.Method != http.MethodDelete {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	name := strings.TrimSpace(r.URL.Path[len("/api/v1/security/api-keys/"):])
+	if name == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"message": "缺少密钥名称"})
+		return
+	}
+	cfg, err := config.Load(h.configPath)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"message": "读取配置失败: " + err.Error()})
+		return
+	}
+	kept := make([]config.APIKeyConfig, 0, len(cfg.Server.APIKeys))
+	found := false
+	for _, k := range cfg.Server.APIKeys {
+		if strings.EqualFold(strings.TrimSpace(k.Name), name) {
+			found = true
+			continue
+		}
+		kept = append(kept, k)
+	}
+	if !found {
+		w.WriteHeader(http.StatusNotFound)
+		json.NewEncoder(w).Encode(map[string]string{"message": "未找到密钥: " + name})
+		return
+	}
+	cfg.Server.APIKeys = kept
+	if err := config.SaveConfig(h.configPath, cfg); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"message": "保存配置失败: " + err.Error()})
+		return
+	}
+	h.setAPIKeys(cfg.Server.APIKeys)
+	log.Printf("已删除 API 密钥 %q", name)
+	json.NewEncoder(w).Encode(map[string]interface{}{"message": "API 密钥已删除"})
+}
+
 // RegisterRoutes 注册路由
 func (h *APIHandler) RegisterRoutes(mux *http.ServeMux) {
 	// Web 界面（无需鉴权，凭据校验在 API 层）
@@ -452,6 +729,8 @@ func (h *APIHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/openvpn/profiles", h.authMiddleware(h.handleOpenVPNProfiles))
 	mux.HandleFunc("/api/v1/openvpn/profiles/", h.authMiddleware(h.handleOpenVPNProfileItem))
 	mux.HandleFunc("/api/v1/security", h.authMiddleware(h.handleSecurity))
+	mux.HandleFunc("/api/v1/security/api-keys", h.authMiddleware(h.handleSecurityAPIKeys))
+	mux.HandleFunc("/api/v1/security/api-keys/", h.authMiddleware(h.handleSecurityAPIKeyItem))
 	mux.HandleFunc("/api/v1/events", h.authMiddleware(h.handleEvents))
 	mux.HandleFunc("/api/v1/wan/latency", h.authMiddleware(h.handleWANLatency))
 }

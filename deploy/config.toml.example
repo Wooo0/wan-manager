@@ -25,6 +25,15 @@ session_ttl = 86400
 # Authorization: Bearer <token> 或 X-Wan-Manager-Token: <token> 头，否则返回 401。
 token = ""
 
+# 方式三：专用 API 密钥（推荐给脚本/HA 采集器等第三方只读使用）。
+# 每把密钥可单独绑定来源 IP，且默认只读（仅 GET/HEAD）；read_write = true 才允许写操作。
+# 请求头同样用 Authorization: Bearer <token> 或 X-Wan-Manager-Token: <token>。
+# [[server.api_keys]]
+# name = "ha-netops"              # 备注名，仅用于展示/排查
+# token = "请换成 32 位以上随机串"
+# allow_ip = "192.168.1.155"      # 允许的来源 IP 或 CIDR，多个用逗号分隔；留空=不限来源
+# read_write = false              # 缺省 false=只读
+
 [collector]
 # 数据采集间隔（秒）
 interval = 1

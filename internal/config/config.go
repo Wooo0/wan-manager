@@ -24,11 +24,24 @@ type ServerConfig struct {
 	Username    string `toml:"username"`     // 账号密码登录：用户名（与 password 同时配置才启用登录）
 	Password    string `toml:"password"`     // 账号密码登录：密码（明文，登录成功后签发会话 token）
 	SessionTTL  int    `toml:"session_ttl"`  // 会话有效期（秒），默认 86400（24 小时）
+
+	// APIKeys 专用 API 密钥（如 HA 采集器），可逐把绑定来源 IP 并默认只读。
+	// TOML 写法：[[server.api_keys]] name/token/allow_ip/read_write
+	APIKeys []APIKeyConfig `toml:"api_keys"`
+}
+
+// APIKeyConfig 一把专用 API 密钥。
+// 与 [server] token（全权备用通道）不同：可绑定来源 IP 白名单，且默认只读（GET/HEAD）。
+type APIKeyConfig struct {
+	Name      string `toml:"name"`       // 用途备注，仅用于展示/日志
+	Token     string `toml:"token"`      // 密钥明文；为空则该条忽略
+	AllowIP   string `toml:"allow_ip"`   // 允许的来源 IP/CIDR，多个用逗号分隔；留空=不限来源
+	ReadWrite bool   `toml:"read_write"` // false/缺省=只读（仅 GET/HEAD）；true=允许写操作
 }
 
 // CollectorConfig 采集配置
 type CollectorConfig struct {
-	Interval int    `toml:"interval"`
+	Interval int          `toml:"interval"`
 	MiWiFi   MiWiFiConfig `toml:"miwifi"`
 }
 
@@ -50,7 +63,7 @@ func DefaultConfig() *Config {
 		Server: ServerConfig{
 			ListenAddr:  "auto", // auto = 自动检测 LAN IP 绑定（失败回退全接口）；也可写死如 "192.168.1.1:8899"
 			EnableLogin: true,   // 默认启用账号密码登录（未设置账号时引导首次初始化）
-			SessionTTL:  86400, // 默认会话有效期 24 小时
+			SessionTTL:  86400,  // 默认会话有效期 24 小时
 		},
 		Collector: CollectorConfig{
 			Interval: 1,
